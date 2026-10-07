@@ -1,0 +1,246 @@
+"""Build the Arm 1 and Arm 2 analysis tables from the filtered extracts.
+
+Leakage rule used throughout: a diagnosis is only "known" at its admission's
+discharge time, and a medication from its order start time. Features use
+information strictly before the index lab; labels use information after it.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from pathlib import Path
+
+import polars as pl
+
+from . import config
+from .labs import clean_labs, wide_panels
+from .routing import route_expr
+from .schema import validate_frame
+
+PROGRESSION_WINDOW = "730d"
+NEXT_DOSE_WINDOW = "180d"
+SYMPTOM_LOOKBACK = "730d"
+
+
+def _prefix_match(code: pl.Expr, version: pl.Expr, prefixes: dict[int, tuple[str, ...]]) -> pl.Expr:
+    expr = pl.lit(False)
+    for ver, pfx in prefixes.items():
+        expr = expr | ((version == ver) & pl.any_horizontal(code.str.starts_with(p) for p in pfx))
+    return expr
+
+
+def load_extracts(extract_dir: Path) -> dict[str, pl.DataFrame]:
+    d = Path(extract_dir)
+    return {p.stem: pl.read_parquet(p) for p in d.glob("*.parquet")}
+
+
+def demographics(patients: pl.DataFrame, admissions: pl.DataFrame) -> pl.DataFrame:
+    """Sex plus most-recent race/insurance (for fairness audits)."""
+    latest = (
+        admissions.sort("admittime")
+        .group_by("subject_id")
+        .agg(pl.col("race").last(), pl.col("insurance").last())
+    )
+    return patients.select("subject_id", pl.col("gender").alias("sex"), "anchor_age", "anchor_year").join(
+        latest, on="subject_id", how="left"
+    )
+
+
+def coded_events(diagnoses: pl.DataFrame, admissions: pl.DataFrame) -> pl.DataFrame:
+    """Diagnoses tagged by category, timestamped at admit and discharge."""
+    code, ver = pl.col("icd_code"), pl.col("icd_version")
+    return (
+        diagnoses.join(admissions.select("hadm_id", "admittime", "dischtime"), on="hadm_id", how="inner")
+        .with_columns(pl.col("admittime", "dischtime").cast(pl.Datetime("us")))
+        .with_columns(
+            thyroid_dx=_prefix_match(code, ver, config.THYROID_DX_PREFIXES),
+            pregnancy_dx=_prefix_match(code, ver, config.PREGNANCY_DX_PREFIXES),
+            hypo_sx=_prefix_match(code, ver, config.HYPO_SYMPTOM_PREFIXES),
+            hyper_sx=_prefix_match(code, ver, config.HYPER_SYMPTOM_PREFIXES),
+        )
+        .filter(pl.col("thyroid_dx") | pl.col("pregnancy_dx") | pl.col("hypo_sx") | pl.col("hyper_sx"))
+        .select("subject_id", "admittime", "dischtime", "icd_code",
+                "thyroid_dx", "pregnancy_dx", "hypo_sx", "hyper_sx")
+    )
+
+
+def levothyroxine_doses(prescriptions: pl.DataFrame) -> pl.DataFrame:
+    """Enteral levothyroxine orders with a daily dose and a dose-change flag."""
+    return (
+        prescriptions.filter(
+            pl.col("drug").str.contains(config.LEVOTHYROXINE_RE)
+            & (pl.col("dose_unit_rx").str.to_lowercase() == "mcg")
+            & ~pl.col("route").fill_null("").str.contains("(?i)^IV")
+        )
+        .with_columns(
+            dose_mcg=pl.col("dose_val_rx").str.extract(r"^\s*([0-9]*\.?[0-9]+)", 1).cast(pl.Float64)
+            * pl.col("doses_per_24_hrs").fill_null(1.0).clip(lower_bound=1.0)
+        )
+        .filter(pl.col("dose_mcg").is_between(12.5, 400))
+        .with_columns(pl.col("starttime").cast(pl.Datetime("us")))
+        .sort("subject_id", "starttime")
+        # Collapse duplicate orders at the same start time to the max dose.
+        .group_by("subject_id", "starttime", maintain_order=True)
+        .agg(pl.col("dose_mcg").max())
+        .with_columns(prev=pl.col("dose_mcg").shift(1).over("subject_id"))
+        .with_columns(dose_changed=pl.col("prev").is_null() | (pl.col("dose_mcg") != pl.col("prev")))
+        .with_columns(
+            last_change_time=pl.when(pl.col("dose_changed")).then(pl.col("starttime"))
+            .forward_fill().over("subject_id")
+        )
+        .drop("prev")
+    )
+
+
+def _features_at_index(
+    idx: pl.DataFrame, events: pl.DataFrame, labs: pl.DataFrame, demo: pl.DataFrame
+) -> pl.DataFrame:
+    """Age, prior-history flags, symptom proxy, antibody status as of index_time."""
+    keys = idx.select("subject_id", "index_time").unique()
+
+    ev = keys.join(events, on="subject_id", how="inner")
+    known = pl.col("dischtime") < pl.col("index_time")
+    recent = known & (pl.col("dischtime") >= pl.col("index_time").dt.offset_by("-" + SYMPTOM_LOOKBACK))
+    hist = ev.group_by("subject_id", "index_time").agg(
+        prior_thyroid_dx=(pl.col("thyroid_dx") & known).any(),
+        # Approximation: any pregnancy-coded stay from 4 weeks before to 40 weeks after.
+        pregnant=(pl.col("pregnancy_dx") & pl.col("admittime").is_between(
+            pl.col("index_time").dt.offset_by("-4w"), pl.col("index_time").dt.offset_by("40w"))).any(),
+        hypo_symptoms=pl.col("icd_code").filter(pl.col("hypo_sx") & recent).n_unique(),
+        hyper_symptoms=pl.col("icd_code").filter(pl.col("hyper_sx") & recent).n_unique(),
+    )
+
+    tpo = (
+        keys.join(labs.filter((pl.col("analyte") == "tpo_ab") & (pl.col("qc_flag") == "ok")),
+                  on="subject_id", how="inner")
+        .filter(pl.col("charttime") <= pl.col("index_time"))
+        .group_by("subject_id", "index_time")
+        .agg(tpo_tested=pl.lit(True), tpo_positive=(pl.col("value") > pl.col("ref_high")).any())
+    )
+
+    return (
+        idx.join(hist, on=["subject_id", "index_time"], how="left")
+        .join(tpo, on=["subject_id", "index_time"], how="left")
+        .join(demo, on="subject_id", how="left")
+        .with_columns(
+            pl.col("prior_thyroid_dx", "pregnant", "tpo_tested", "tpo_positive").fill_null(False),
+            pl.col("hypo_symptoms", "hyper_symptoms").fill_null(0).cast(pl.Int64),
+            age=(pl.col("anchor_age") + pl.col("index_time").dt.year() - pl.col("anchor_year")).cast(pl.Int64),
+        )
+        .with_columns(symptom_score=pl.col("hypo_symptoms") + pl.col("hyper_symptoms"))
+        .drop("anchor_age", "anchor_year")
+    )
+
+
+def build_arm1(labs: pl.DataFrame, events: pl.DataFrame, doses_any: pl.DataFrame, demo: pl.DataFrame) -> pl.DataFrame:
+    """First TSH for each patient with no prior thyroid diagnosis or thyroid medication."""
+    panels = wide_panels(labs).rename({"charttime": "index_time"})
+    first_rx = doses_any.group_by("subject_id").agg(first_rx=pl.col("starttime").min().cast(pl.Datetime("us")))
+
+    feats = _features_at_index(panels, events, labs, demo).join(first_rx, on="subject_id", how="left")
+    new_pts = feats.filter(
+        ~pl.col("prior_thyroid_dx")
+        & (pl.col("first_rx").is_null() | (pl.col("first_rx") > pl.col("index_time")))
+    )
+    index = new_pts.sort("index_time").group_by("subject_id", maintain_order=True).first()
+
+    # Progression label for the gray-zone classifier (Arm 1, step 5).
+    later = (
+        index.select("subject_id", "index_time")
+        .join(labs.filter((pl.col("analyte") == "tsh") & (pl.col("qc_flag") == "ok")), on="subject_id")
+        .filter(pl.col("charttime") > pl.col("index_time"))
+        .group_by("subject_id")
+        .agg(
+            max_tsh_window=pl.col("value").filter(
+                pl.col("charttime") <= pl.col("index_time").dt.offset_by(PROGRESSION_WINDOW)).max(),
+            followup_days=(pl.col("charttime").max() - pl.col("index_time").first()).dt.total_days(),
+        )
+    )
+    out = (
+        index.join(later, on="subject_id", how="left")
+        .with_columns(
+            started_rx_window=pl.col("first_rx").is_not_null()
+            & (pl.col("first_rx") <= pl.col("index_time").dt.offset_by(PROGRESSION_WINDOW)),
+            followup_days=pl.col("followup_days").fill_null(0),
+        )
+        .with_columns(
+            progressed_2y=(pl.col("max_tsh_window").fill_null(0) > config.TSH_TREAT_HIGH)
+            | pl.col("started_rx_window"),
+            route=route_expr(),
+        )
+        .sort("subject_id")
+    )
+    return validate_frame("arm1_cohort", out)
+
+
+def assign_split(subject_ids: pl.Series, train_fraction=config.ARM2_TRAIN_FRACTION, seed=config.RANDOM_SEED) -> pl.Series:
+    """Deterministic patient-level split, stable as the cohort grows."""
+    def bucket(sid: int) -> str:
+        h = int(hashlib.sha256(f"{seed}:{sid}".encode()).hexdigest()[:8], 16) / 0xFFFFFFFF
+        return "train" if h < train_fraction else "calibration"
+    return subject_ids.map_elements(bucket, return_dtype=pl.String)
+
+
+def build_arm2(labs: pl.DataFrame, events: pl.DataFrame, doses: pl.DataFrame, demo: pl.DataFrame) -> pl.DataFrame:
+    """One row per TSH drawn while on levothyroxine, with next-step outcomes."""
+    tsh = (
+        labs.filter((pl.col("analyte") == "tsh") & (pl.col("qc_flag") == "ok"))
+        .select("subject_id", pl.col("charttime").alias("index_time"), pl.col("value").alias("tsh"), "outpatient")
+        .sort("subject_id", "index_time")
+    )
+    d = doses.sort("subject_id", "starttime")
+    on_tx = tsh.join_asof(
+        d.select("subject_id", "starttime", pl.col("dose_mcg").alias("current_dose_mcg"), "last_change_time"),
+        left_on="index_time", right_on="starttime", by="subject_id", strategy="backward", check_sortedness=False,
+    ).filter(pl.col("starttime").is_not_null())
+
+    nxt_dose = on_tx.select("subject_id", "index_time").join_asof(
+        d.select("subject_id", pl.col("starttime").alias("next_time"), pl.col("dose_mcg").alias("next_dose_mcg")),
+        left_on="index_time", right_on="next_time", by="subject_id",
+        strategy="forward", tolerance=NEXT_DOSE_WINDOW, allow_exact_matches=False, check_sortedness=False,
+    )
+    nxt_tsh = tsh.with_columns(
+        next_tsh_time=pl.col("index_time").shift(-1).over("subject_id")
+    ).select("subject_id", "index_time", "next_tsh_time")
+
+    feats = _features_at_index(on_tx, events, labs, demo)
+    out = (
+        feats.join(nxt_dose, on=["subject_id", "index_time"], how="left")
+        .join(nxt_tsh, on=["subject_id", "index_time"], how="left")
+        .with_columns(
+            weeks_since_dose_change=(pl.col("index_time") - pl.col("last_change_time")).dt.total_hours() / (24 * 7),
+            dose_direction=pl.when(pl.col("next_dose_mcg").is_null()).then(None)
+            .when(pl.col("next_dose_mcg") > pl.col("current_dose_mcg")).then(pl.lit("rose"))
+            .when(pl.col("next_dose_mcg") < pl.col("current_dose_mcg")).then(pl.lit("fell"))
+            .otherwise(pl.lit("held")),
+            retest_days=(pl.col("next_tsh_time") - pl.col("index_time")).dt.total_hours() / 24,
+        )
+        .drop("starttime", "last_change_time", "next_time", "next_tsh_time")
+        .sort("subject_id", "index_time")
+    )
+    out = out.with_columns(split=assign_split(out["subject_id"]))
+    return validate_frame("arm2_events", out)
+
+
+def build_all(extract_dir: Path, out_dir: Path) -> dict[str, pl.DataFrame]:
+    x = load_extracts(extract_dir)
+    labs = clean_labs(x["labevents"])
+    demo = demographics(x["patients"], x["admissions"])
+    events = coded_events(x["diagnoses_icd"], x["admissions"])
+    all_thyroid_rx = x["prescriptions"].filter(
+        pl.col("drug").str.contains(config.THYROID_REPLACEMENT_RE)
+        | pl.col("drug").str.contains(config.ANTITHYROID_RE)
+    )
+    doses = levothyroxine_doses(x["prescriptions"])
+
+    tables = {
+        "thyroid_labs": labs,
+        "levothyroxine_doses": doses,
+        "arm1_cohort": build_arm1(labs, events, all_thyroid_rx, demo),
+        "arm2_events": build_arm2(labs, events, doses, demo),
+    }
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for name, df in tables.items():
+        df.write_parquet(out_dir / f"{name}.parquet")
+    return tables

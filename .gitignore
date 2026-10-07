@@ -1,0 +1,8 @@
+# Never commit patient data — the PhysioNet DUA forbids redistribution.
+data/
+!data/.gitkeep
+.venv/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+.DS_Store
