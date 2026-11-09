@@ -84,8 +84,11 @@ def levothyroxine_doses(prescriptions: pl.DataFrame) -> pl.DataFrame:
         .agg(pl.col("dose_mcg").max())
         .with_columns(prev=pl.col("dose_mcg").shift(1).over("subject_id"))
         .with_columns(dose_changed=pl.col("prev").is_null() | (pl.col("dose_mcg") != pl.col("prev")))
+        # The first observed order is often a home dose continued on admission (MIMIC
+        # prescriptions are inpatient-only), so it doesn't start the steady-state clock:
+        # time since change stays unknown until we see the dose actually move.
         .with_columns(
-            last_change_time=pl.when(pl.col("dose_changed")).then(pl.col("starttime"))
+            last_change_time=pl.when(pl.col("dose_changed") & pl.col("prev").is_not_null()).then(pl.col("starttime"))
             .forward_fill().over("subject_id")
         )
         .drop("prev")
@@ -139,12 +142,13 @@ def build_arm1(labs: pl.DataFrame, events: pl.DataFrame, doses_any: pl.DataFrame
 
     feats = _features_at_index(panels, events, labs, demo).join(first_rx, on="subject_id", how="left")
     new_pts = feats.filter(
-        ~pl.col("prior_thyroid_dx")
+        (pl.col("age") >= config.MIN_AGE)
+        & ~pl.col("prior_thyroid_dx")
         & (pl.col("first_rx").is_null() | (pl.col("first_rx") > pl.col("index_time")))
     )
     index = new_pts.sort("index_time").group_by("subject_id", maintain_order=True).first()
 
-    # Progression label for the gray-zone classifier (Arm 1, step 5).
+    # Progression label for the gray-zone risk model.
     later = (
         index.select("subject_id", "index_time")
         .join(labs.filter((pl.col("analyte") == "tsh") & (pl.col("qc_flag") == "ok")), on="subject_id")
@@ -203,7 +207,7 @@ def build_arm2(labs: pl.DataFrame, events: pl.DataFrame, doses: pl.DataFrame, de
         next_tsh_time=pl.col("index_time").shift(-1).over("subject_id")
     ).select("subject_id", "index_time", "next_tsh_time")
 
-    feats = _features_at_index(on_tx, events, labs, demo)
+    feats = _features_at_index(on_tx, events, labs, demo).filter(pl.col("age") >= config.MIN_AGE)
     out = (
         feats.join(nxt_dose, on=["subject_id", "index_time"], how="left")
         .join(nxt_tsh, on=["subject_id", "index_time"], how="left")

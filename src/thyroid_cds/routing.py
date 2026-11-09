@@ -1,4 +1,4 @@
-"""Arm 1 deterministic routing (steps 2-4).
+"""Arm 1 deterministic routing, as a Polars expression for whole cohorts.
 
 Routes never produce a numeric dose: guideline routes point the clinician at
 the published guidance, and only `gray_zone` patients go to the ML model.
@@ -9,17 +9,6 @@ from __future__ import annotations
 import polars as pl
 
 from . import config
-
-ROUTES = {
-    "pregnancy_ata": "Pregnant: apply trimester-specific ATA 2017 TSH targets (no model).",
-    "guideline_overt_hypo": "TSH > 10: follow ATA/AACE hypothyroidism treatment guideline (no model).",
-    "guideline_suppressed": "TSH < 0.1 with symptoms: follow ATA hyperthyroidism evaluation guideline (no model).",
-    "gray_zone": "TSH 4.5-10 with normal Free T4: progression-risk model with SHAP drivers.",
-    "gray_zone_needs_ft4": "TSH 4.5-10 but no Free T4 on file: order Free T4 before scoring.",
-    "discordant_review": "High TSH with high Free T4 (assay interference / TSH-oma?): clinician review.",
-    "suppressed_asymptomatic":"TSH < 0.1 without coded symptoms: outside model scope, clinician review.",
-    "no_action": "TSH not in an actionable range.",
-}
 
 
 def route_expr() -> pl.Expr:

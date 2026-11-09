@@ -1,52 +1,186 @@
-"""Thyroid CDS prototype web app. Standard library only.
+"""Thyroid CDS prototype web app. Standard library only, works offline.
 
     python3 app.py            ->  http://localhost:8000
+
+The Cohort tab reads aggregate stats from data/processed/summary.json, written by
+`python -m thyroid_cds.build` (override with THYROID_SUMMARY=/path/to/summary.json).
 """
 
 from __future__ import annotations
 
 import html
+import json
+import math
 import os
+import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from urllib.parse import parse_qs, urlparse
+from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urlparse
 
-import arms
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT / "src"))
 
-PAGE = """<!doctype html>
-<html><head><meta charset="utf-8"><title>Thyroid CDS prototype</title>
-<style>
-  body {{ font-family: system-ui, sans-serif; max-width: 720px; margin: 2rem auto; padding: 0 1rem; color: #222; }}
-  form {{ border: 1px solid #ddd; border-radius: 8px; padding: 1rem 1.25rem; margin-bottom: 1.5rem; }}
-  label {{ display: block; margin: .5rem 0; }}
-  input[type=number] {{ width: 8rem; }}
-  .result {{ background: #f3f7ff; border-left: 4px solid #3b6fd8; padding: .75rem 1rem; margin-top: 1rem; }}
-  .note {{ color: #777; font-size: .85rem; }}
-</style></head><body>
-<h1>Thyroid CDS prototype</h1>
-<p class="note">Decision support only. Never outputs a dose. Not for clinical use.</p>
+from thyroid_cds import arms  # noqa: E402  (stdlib-only module)
 
-<form method="get" action="/">
-  <h2>Arm 1: new / undiagnosed patient</h2>
-  <input type="hidden" name="arm" value="1">
-  <label>TSH (uIU/mL) <input type="number" step="any" name="tsh" required value="{a1_tsh}"></label>
-  <label>Free T4 (ng/dL, blank if not drawn) <input type="number" step="any" name="ft4" value="{a1_ft4}"></label>
-  <label><input type="checkbox" name="pregnant" {a1_preg}> Pregnant</label>
-  <label><input type="checkbox" name="symptomatic" {a1_sym}> Hyperthyroid symptoms</label>
-  <label><input type="checkbox" name="tpo" {a1_tpo}> TPO antibody positive</label>
-  <button>Evaluate</button>
-  {a1_result}
-</form>
+SUMMARY_PATH = Path(os.environ.get("THYROID_SUMMARY", ROOT / "data/processed/summary.json"))
 
-<form method="get" action="/">
-  <h2>Arm 2: on levothyroxine</h2>
-  <input type="hidden" name="arm" value="2">
-  <label>TSH (uIU/mL) <input type="number" step="any" name="tsh" required value="{a2_tsh}"></label>
-  <label>Weeks since last dose change (blank if unknown) <input type="number" step="any" name="weeks" value="{a2_weeks}"></label>
-  <label><input type="checkbox" name="pregnant" {a2_preg}> Pregnant</label>
-  <button>Evaluate</button>
-  {a2_result}
-</form>
-</body></html>"""
+TABS = [("overview", "Overview"), ("arm1", "Arm 1 · New patient"), ("arm2", "Arm 2 · On levothyroxine"),
+        ("cohort", "Cohort data")]
+
+ARM1_EXAMPLES = [
+    ("Subclinical, TPO+", dict(tsh=7.2, ft4=1.1, tpo="on")),
+    ("Overt hypothyroid", dict(tsh=14, ft4=0.7)),
+    ("Gray zone, no FT4", dict(tsh=6.1)),
+    ("Pregnant", dict(tsh=3.9, ft4=1.2, pregnant="on")),
+    ("Suppressed + symptoms", dict(tsh=0.03, ft4=2.4, symptomatic="on")),
+]
+ARM2_EXAMPLES = [
+    ("Under-replaced", dict(tsh=8.4, weeks=10)),
+    ("Over-replaced", dict(tsh=0.08, weeks=12)),
+    ("On target", dict(tsh=1.9, weeks=30)),
+    ("Too soon to tell", dict(tsh=7, weeks=3)),
+    ("Pregnant", dict(tsh=3, pregnant="on")),
+]
+
+ROUTE_LABELS = {k: v[0] for k, v in arms.ARM1_ROUTES.items()}
+
+CSS = """
+:root {
+  color-scheme: light;
+  --bg: #f6f6f4; --surface: #ffffff; --surface-2: #f0f0ed; --border: #e3e2de;
+  --text: #16161a; --text-2: #55545e; --muted: #8a8994;
+  --accent: #2a78d6; --accent-soft: #e6effb;
+  --guideline: #6250d6; --guideline-soft: #eeecfb;
+  --model: #2a78d6; --model-soft: #e6effb;
+  --review: #b26b00; --review-soft: #fbf1df;
+  --ok: #1f8a5b; --ok-soft: #e3f4ec;
+  --band: #d6ecdf;
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg: #121214; --surface: #1b1b1e; --surface-2: #242428; --border: #303036;
+    --text: #f0efec; --text-2: #c3c2b7; --muted: #8d8c96;
+    --accent: #5b9cf0; --accent-soft: #1d2b3f;
+    --guideline: #9085e9; --guideline-soft: #27243f;
+    --model: #5b9cf0; --model-soft: #1d2b3f;
+    --review: #e0a03a; --review-soft: #3a2d17;
+    --ok: #3fbf86; --ok-soft: #173326;
+    --band: #1e3a2b;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+  font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, system-ui, sans-serif; }
+a { color: var(--accent); }
+header { background: var(--surface); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 2; }
+.bar { max-width: 1080px; margin: 0 auto; padding: 0 16px; display: flex; align-items: center; gap: 24px; height: 60px; }
+.brand { display: flex; align-items: center; gap: 10px; font-weight: 650; letter-spacing: -.01em; white-space: nowrap; }
+.logo { width: 28px; height: 28px; border-radius: 8px; background: var(--accent); color: #fff;
+  display: grid; place-items: center; font-size: 13px; font-weight: 700; }
+nav { display: flex; gap: 4px; overflow-x: auto; flex: 1; min-width: 0; }
+nav a { padding: 7px 12px; border-radius: 8px; color: var(--text-2); text-decoration: none; white-space: nowrap; font-size: 14px; }
+nav a:hover { background: var(--surface-2); color: var(--text); }
+nav a.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.pill { font-size: 12px; color: var(--text-2); border: 1px solid var(--border); border-radius: 999px; padding: 3px 10px; white-space: nowrap; }
+main { max-width: 1080px; margin: 0 auto; padding: 28px 16px 64px; }
+h1 { font-size: 28px; letter-spacing: -.02em; margin: 0 0 22px; line-height: 1.2; }
+h2 { font-size: 17px; margin: 0 0 14px; letter-spacing: -.01em; }
+h3 { font-size: 14px; margin: 0 0 8px; }
+.lede { color: var(--text-2); font-size: 16px; margin: 0 0 24px; max-width: 760px; }
+.card { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 22px; }
+.grid { display: grid; gap: 18px; }
+.two { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); align-items: start; }
+.halves { grid-template-columns: 1fr 1fr; }
+.four { grid-template-columns: repeat(4, 1fr); }
+@media (max-width: 820px) { .two, .halves, .four { grid-template-columns: 1fr; } nav a { padding: 7px 9px; } .pill { display: none; } }
+label { display: block; font-size: 13px; color: var(--text-2); margin: 0 0 14px; }
+label .hint { color: var(--muted); }
+input[type=number] { display: block; width: 100%; margin-top: 5px; padding: 10px 12px; font: inherit; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 9px; }
+input[type=number]:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
+.check { display: flex; align-items: center; gap: 9px; color: var(--text); font-size: 14px; margin-bottom: 10px; }
+.check input { width: 16px; height: 16px; accent-color: var(--accent); }
+button { margin-top: 8px; width: 100%; padding: 11px; border: 0; border-radius: 9px; background: var(--accent); color: #fff;
+  font: inherit; font-weight: 600; cursor: pointer; }
+button:hover { filter: brightness(1.08); }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 18px; }
+.chips span { font-size: 12px; color: var(--muted); align-self: center; margin-right: 2px; }
+.chip { font-size: 12.5px; padding: 5px 11px; border-radius: 999px; border: 1px solid var(--border); color: var(--text-2);
+  text-decoration: none; background: var(--surface); }
+.chip:hover { border-color: var(--accent); color: var(--accent); }
+.empty { color: var(--muted); text-align: center; padding: 56px 12px; }
+.badge { display: inline-block; font-size: 11.5px; font-weight: 650; letter-spacing: .04em; text-transform: uppercase;
+  padding: 3px 9px; border-radius: 6px; }
+.t-guideline { color: var(--guideline); background: var(--guideline-soft); }
+.t-model { color: var(--model); background: var(--model-soft); }
+.t-review { color: var(--review); background: var(--review-soft); }
+.t-ok { color: var(--ok); background: var(--ok-soft); }
+.result-title { font-size: 24px; font-weight: 680; letter-spacing: -.02em; margin: 10px 0 4px; }
+.result-msg { color: var(--text-2); margin: 0 0 18px; }
+code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--muted); }
+.path { list-style: none; padding: 0; margin: 0 0 6px; counter-reset: s; }
+.path li { display: flex; justify-content: space-between; gap: 12px; padding: 8px 12px; border-radius: 8px; font-size: 14px; color: var(--text-2); }
+.path li::before { counter-increment: s; content: counter(s); width: 20px; height: 20px; border-radius: 50%; background: var(--surface-2);
+  font-size: 11px; display: grid; place-items: center; flex: none; color: var(--muted); }
+.path li span.q { flex: 1; }
+.path li b { font-weight: 600; font-size: 12.5px; }
+.path li.yes b { color: var(--text); }
+.path li.no b { color: var(--muted); font-weight: 500; }
+.path li.final { background: var(--surface-2); color: var(--text); font-weight: 600; }
+.path li.final::before { content: ""; counter-increment: none; background: var(--accent); width: 8px; height: 8px; margin: 6px; }
+.section-label { font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin: 18px 0 8px; }
+.meter { height: 10px; border-radius: 6px; background: var(--surface-2); overflow: hidden; margin: 8px 0 6px; }
+.meter i { display: block; height: 100%; background: var(--accent); border-radius: 0 4px 4px 0; }
+.big { font-size: 34px; font-weight: 700; letter-spacing: -.03em; line-height: 1.1; }
+.note { color: var(--muted); font-size: 12.5px; }
+.gauge { position: relative; height: 34px; margin: 10px 0 4px; }
+.gauge .track { position: absolute; top: 12px; left: 0; right: 0; height: 10px; border-radius: 6px; background: var(--surface-2); }
+.gauge .band { position: absolute; top: 12px; height: 10px; background: var(--band); }
+.gauge .dot { position: absolute; top: 6px; width: 4px; height: 22px; margin-left: -2px; border-radius: 2px; background: var(--text); }
+.gauge-axis { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+.stat .k { font-size: 12.5px; color: var(--text-2); }
+.stat .v { font-size: 28px; font-weight: 700; letter-spacing: -.02em; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.stat .s { font-size: 12px; color: var(--muted); }
+.bars { display: grid; grid-template-columns: max-content 1fr max-content; gap: 8px 12px; align-items: center; font-size: 13.5px; }
+.bars .lab { color: var(--text-2); }
+.bars .track { height: 14px; background: var(--surface-2); border-radius: 0 4px 4px 0; }
+.bars .fill { height: 100%; background: var(--accent); border-radius: 0 4px 4px 0; }
+.bars .fill.sup { background: repeating-linear-gradient(45deg, var(--muted) 0 2px, transparent 2px 5px); width: 12px !important; }
+.bars .num { font-variant-numeric: tabular-nums; color: var(--text); text-align: right; }
+table { border-collapse: separate; border-spacing: 3px; width: 100%; font-size: 13.5px; }
+th { font-weight: 600; color: var(--text-2); text-align: left; padding: 6px 8px; font-size: 12.5px; }
+td { padding: 9px 8px; border-radius: 6px; text-align: center; font-variant-numeric: tabular-nums; }
+td.rowh { text-align: left; color: var(--text-2); }
+.flow { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-top: 14px; }
+.flow .node { border: 1px solid var(--border); border-radius: 12px; padding: 16px; background: var(--surface); }
+.flow .entry { grid-column: 1 / -1; text-align: center; background: var(--surface-2); }
+.flow ol, .card ul { margin: 6px 0 0; padding-left: 20px; color: var(--text-2); font-size: 14px; }
+.flow li, .card ul li { margin: 3px 0; }
+.steps { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; }
+@media (max-width: 820px) { .steps { grid-template-columns: 1fr; } }
+.steps div { background: var(--surface-2); border-radius: 10px; padding: 12px; font-size: 13px; color: var(--text-2); }
+.steps b { display: block; color: var(--text); font-size: 13.5px; margin-bottom: 2px; }
+.banner { font-size: 12.5px; color: var(--text-2); background: var(--surface-2); border-radius: 10px; padding: 9px 14px; margin-bottom: 22px; }
+"""
+
+
+
+def esc(x) -> str:
+    return html.escape(str(x))
+
+
+def fmt(n, pct=False) -> str:
+    if n is None:
+        return "&lt;11" if not pct else "n/a"
+    return f"{n:.0%}" if pct else f"{n:,}"
+
+
+def load_summary() -> dict | None:
+    try:
+        return json.loads(SUMMARY_PATH.read_text())
+    except (OSError, ValueError):
+        return None
 
 
 def _num(q: dict, key: str) -> float | None:
@@ -54,30 +188,227 @@ def _num(q: dict, key: str) -> float | None:
     return float(v) if v else None
 
 
-def render(query: str) -> str:
-    q = parse_qs(query)
-    arm = q.get("arm", [""])[0]
-    fields = {k: "" for k in ["a1_tsh", "a1_ft4", "a1_preg", "a1_sym", "a1_tpo", "a1_result",
-                              "a2_tsh", "a2_weeks", "a2_preg", "a2_result"]}
-    checked = lambda k: "checked" if k in q else ""
+def _val(x) -> str:
+    return "" if x is None else f"{x:g}"
+
+
+def chips(tab: str, examples) -> str:
+    links = "".join(f'<a class="chip" href="/?{urlencode(dict(tab=tab, **params))}">{esc(name)}</a>'
+                    for name, params in examples)
+    return f'<div class="chips"><span>Try a case:</span>{links}</div>'
+
+
+def page(tab: str, body: str, summary: dict | None) -> str:
+    nav = "".join(f'<a href="/?tab={k}" class="{"on" if k == tab else ""}">{v}</a>' for k, v in TABS)
+    src = esc(summary["source"]) if summary else "No cohort built"
+    return f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Thyroid CDS</title><style>{CSS}</style></head><body>
+<header><div class="bar"><div class="brand"><div class="logo">T</div>Thyroid CDS</div>
+<nav>{nav}</nav><span class="pill">Data: {src}</span></div></header>
+<main>{body}</main></body></html>"""
+
+
+
+def overview(summary: dict | None) -> str:
+    stats = ""
+    if summary:
+        f = summary["funnel"]
+        stats = f"""<div class="grid four" style="margin-top:18px">
+  {stat("Patients", fmt(f["patients"]))}
+  {stat("Patients with a TSH", fmt(f["patients_with_tsh"]))}
+  {stat("Arm 1 · new patients", fmt(f["arm1_new"]))}
+  {stat("Arm 2 · on levothyroxine", fmt(f["arm2_patients"]))}
+</div>"""
+    return f"""
+<h1>Decision support for thyroid testing &amp; titration</h1>
+
+<div class="grid">
+  <div class="card"><h2>How a patient is routed</h2>
+    <div class="flow">
+      <div class="node entry"><b>TSH result</b> &rarr; already on levothyroxine?</div>
+      <div class="node"><span class="badge t-guideline">No</span><h3 style="margin-top:8px">Arm 1 · New patient</h3>
+        <ol><li>Pregnancy &rarr; ATA 2017 targets</li><li>Clear-cut labs &rarr; published guideline</li>
+        <li>Missing / discordant labs &rarr; order test or clinician review</li>
+        <li>Gray zone (TSH 4.5–10, normal FT4) &rarr; 2-year progression risk</li></ol></div>
+      <div class="node"><span class="badge t-model">Yes</span><h3 style="margin-top:8px">Arm 2 · On treatment</h3>
+        <ol><li>Too soon after a change &rarr; wait</li><li>TSH vs. target &rarr; increase / hold / decrease</li>
+        <li>Recheck interval</li><li>Direction only, never a dose amount</li></ol></div>
+    </div></div>
+</div>
+
+<div class="card" style="margin-top:18px"><h2>Data: MIMIC-III</h2><div class="steps">
+  <div><b>1 · Filter</b>Thyroid labs only</div>
+  <div><b>2 · Clean</b>Units, "&lt;0.01" values</div>
+  <div><b>3 · Link</b>TSH + Free T4, diagnoses</div>
+  <div><b>4 · Cohorts</b>New vs. on treatment</div>
+  <div><b>5 · Outcomes</b>What happened next</div>
+</div>{stats}</div>"""
+
+
+def stat(k: str, v: str, s: str = "") -> str:
+    return f'<div class="card stat"><div class="k">{k}</div><div class="v">{v}</div><div class="s">{s}</div></div>'
+
+
+def arm1_tab(q: dict, summary: dict | None) -> str:
+    tsh = ft4 = None
+    result = '<div class="empty">Pick an example case or enter labs.</div>'
     try:
-        if arm == "1":
+        if "tsh" in q:
             tsh, ft4 = _num(q, "tsh"), _num(q, "ft4")
-            r = arms.arm1(tsh, ft4, "pregnant" in q, "symptomatic" in q, "tpo" in q)
-            risk = (f"<br><b>Estimated 2-year progression risk: {r['risk_2y']:.1%}</b> "
-                    "<span class='note'>(placeholder from published base rates)</span>") if r["risk_2y"] else ""
-            fields.update(a1_tsh=tsh, a1_ft4="" if ft4 is None else ft4, a1_preg=checked("pregnant"),
-                          a1_sym=checked("symptomatic"), a1_tpo=checked("tpo"),
-                          a1_result=f"<div class='result'><b>{r['route']}</b><br>{html.escape(r['message'])}{risk}</div>")
-        elif arm == "2":
-            tsh, weeks = _num(q, "tsh"), _num(q, "weeks")
-            r = arms.arm2(tsh, weeks, "pregnant" in q)
-            fields.update(a2_tsh=tsh, a2_weeks="" if weeks is None else weeks, a2_preg=checked("pregnant"),
-                          a2_result=f"<div class='result'><b>{r['direction']}</b> · retest in ~{r['retest_weeks']} weeks"
-                                    f"<br>{html.escape(r['message'])}</div>")
+            result = arm1_result(arms.arm1(tsh, ft4, "pregnant" in q, "symptomatic" in q, "tpo" in q), summary)
     except (TypeError, ValueError):
-        fields[f"a{arm}_result"] = "<div class='result'>Please enter a valid TSH.</div>"
-    return PAGE.format(**fields)
+        result = '<div class="empty">Please enter a valid TSH.</div>'
+    ck = lambda k: "checked" if k in q else ""
+    return f"""
+<h1>Arm 1 · New or undiagnosed patient</h1>
+<div class="grid two">
+  <form class="card" method="get" action="/">
+    <input type="hidden" name="tab" value="arm1">
+    {chips("arm1", ARM1_EXAMPLES)}
+    <label>TSH <span class="hint">uIU/mL</span><input type="number" step="any" min="0" name="tsh" required value="{_val(tsh)}" autofocus></label>
+    <label>Free T4 <span class="hint">ng/dL · leave blank if not drawn</span><input type="number" step="any" min="0" name="ft4" value="{_val(ft4)}"></label>
+    <label class="check"><input type="checkbox" name="pregnant" {ck("pregnant")}> Pregnant</label>
+    <label class="check"><input type="checkbox" name="symptomatic" {ck("symptomatic")}> Hyperthyroid symptoms</label>
+    <label class="check"><input type="checkbox" name="tpo" {ck("tpo")}> TPO antibody positive</label>
+    <button>Evaluate</button>
+  </form>
+  <div class="card">{result}</div>
+</div>"""
+
+
+def arm1_result(r: dict, summary: dict | None) -> str:
+    steps = r["steps"]
+    path = "".join(
+        f'<li class="{"yes" if a else "no"}"><span class="q">{esc(s)}</span><b>{"Yes" if a else "No"}</b></li>'
+        for s, a in steps) + f'<li class="final"><span class="q">&rarr; {esc(r["title"])}</span></li>'
+    kind = {"guideline": "Guideline pathway", "model": "Risk model", "review": "Clinician review", "ok": "No action"}
+    risk = ""
+    if r["risk_2y"] is not None:
+        risk = (f'<div class="section-label">Estimated 2-year progression to overt hypothyroidism</div>'
+                f'<div class="big">{r["risk_2y"]:.1%}</div><div class="meter"><i style="width:{r["risk_2y"]:.1%}"></i></div>'
+                f'<div class="note">Placeholder from published rates (Whickham study).</div>')
+    return f"""<span class="badge t-{r["tone"]}">{kind[r["tone"]]}</span>
+<div class="result-title">{esc(r["title"])}</div>
+<p class="result-msg">{esc(r["message"])}</p>
+<div class="section-label">Decision path</div><ol class="path">{path}</ol>
+{risk}"""
+
+
+def arm2_tab(q: dict) -> str:
+    tsh = weeks = None
+    result = '<div class="empty">Pick an example case or enter a TSH.</div>'
+    try:
+        if "tsh" in q:
+            tsh, weeks = _num(q, "tsh"), _num(q, "weeks")
+            result = arm2_result(tsh, arms.arm2(tsh, weeks, "pregnant" in q))
+    except (TypeError, ValueError):
+        result = '<div class="empty">Please enter a valid TSH.</div>'
+    return f"""
+<h1>Arm 2 · On levothyroxine</h1>
+<div class="grid two">
+  <form class="card" method="get" action="/">
+    <input type="hidden" name="tab" value="arm2">
+    {chips("arm2", ARM2_EXAMPLES)}
+    <label>TSH <span class="hint">uIU/mL</span><input type="number" step="any" min="0" name="tsh" required value="{_val(tsh)}" autofocus></label>
+    <label>Weeks since last dose change <span class="hint">blank if unknown</span><input type="number" step="any" min="0" name="weeks" value="{_val(weeks)}"></label>
+    <label class="check"><input type="checkbox" name="pregnant" {"checked" if "pregnant" in q else ""}> Pregnant</label>
+    <button>Evaluate</button>
+  </form>
+  <div class="card">{result}</div>
+</div>"""
+
+
+def _gauge_pos(v: float, lo=0.01, hi=100.0) -> float:
+    v = min(max(v, lo), hi)
+    return 100 * (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+
+
+def arm2_result(tsh: float, r: dict) -> str:
+    lo, hi = arms.TSH_TARGET
+    a, b = _gauge_pos(lo), _gauge_pos(hi)
+    retest = f"~{r['retest_weeks']:g} weeks" if r["retest_weeks"] < 26 else "6–12 months"
+    return f"""<span class="badge t-{r["tone"]}">Suggested direction</span>
+<div class="result-title" style="text-transform:capitalize">{esc(r["direction"])}</div>
+<p class="result-msg">{esc(r["message"])}</p>
+<div class="section-label">TSH {tsh:g} vs. target {lo}–{hi} uIU/mL (log scale)</div>
+<div class="gauge" title="TSH {tsh:g} uIU/mL"><div class="track"></div>
+  <div class="band" style="left:{a:.1f}%;width:{b - a:.1f}%"></div><div class="dot" style="left:{_gauge_pos(tsh):.1f}%"></div></div>
+<div class="gauge-axis"><span>0.01</span><span>0.1</span><span>1</span><span>10</span><span>100</span></div>
+<div class="section-label">Recheck TSH in</div><div class="big">{retest}</div>
+"""
+
+
+def cohort_tab(s: dict | None) -> str:
+    if not s:
+        return f"""<h1>Cohort data</h1><div class="card"><p>No summary found at <code>{esc(SUMMARY_PATH)}</code>.</p>
+<p>Build it from MIMIC with:</p><pre><code>python -m thyroid_cds.build --mimic-root data/raw/mimiciii/1.4</code></pre></div>"""
+    f, labs, a1, a2 = s["funnel"], s["labs"], s["arm1"], s["arm2"]
+
+    counts = [(ROUTE_LABELS[k], v) for k, v in a1["routes"].items()]
+    top = max([v for _, v in counts if v] or [1])
+    bars = "".join(
+        f'<div class="lab">{esc(name)}</div><div class="track" title="{esc(name)}: {fmt(v)}">'
+        f'<div class="fill{" sup" if v is None else ""}" style="width:{0 if v is None else 100 * v / top:.1f}%"></div></div>'
+        f'<div class="num">{fmt(v)}</div>' for name, v in sorted(counts, key=lambda c: -(c[1] or 0.5)))
+
+    rows = [("consider increase", "Increase"), ("hold", "Hold"), ("consider decrease", "Decrease")]
+    cols = [("rose", "Rose"), ("held", "Held"), ("fell", "Fell")]
+    match = {"consider increase": "rose", "hold": "held", "consider decrease": "fell"}
+    body = ""
+    for rk, rl in rows:
+        cells = a2["concordance"][rk]
+        total = sum(v for v in cells.values() if v) or 1
+        tds = ""
+        for ck, _ in cols:
+            v = cells[ck]
+            share = (v or 0) / total
+            border = "box-shadow: inset 0 0 0 2px var(--accent);" if match[rk] == ck else ""
+            tds += (f'<td style="background: color-mix(in srgb, var(--accent) {12 + 60 * share:.0f}%, var(--surface));{border}"'
+                    f' title="CDS {rl.lower()}, clinician dose {ck}: {fmt(v)}">{fmt(v)}</td>')
+        body += f'<tr><td class="rowh">{rl}</td>{tds}</tr>'
+    agree = a2["agreement_rate"]
+
+    return f"""
+<h1>Cohort data</h1>
+<div class="grid four">
+  {stat("Patients", fmt(f["patients"]))}
+  {stat("Patients with a TSH", fmt(f["patients_with_tsh"]), f"{fmt(labs['tsh_results'])} TSH results")}
+  {stat("Arm 1 · new patients", fmt(f["arm1_new"]), f"{fmt(f['arm1_gray_zone'])} in the gray zone")}
+  {stat("Arm 2 · on levothyroxine", fmt(f["arm2_patients"]), f"{fmt(a2['events'])} TSH draws")}
+</div>
+<div class="grid halves" style="margin-top:18px">
+  <div class="card"><h2>Where Arm 1 sends new patients</h2><div class="bars">{bars}</div>
+</div>
+  <div class="card"><h2>Arm 2 vs. what doctors did</h2>
+    <table><tr><th>Tool says ↓ / doctor →</th>{"".join(f"<th>{c}</th>" for _, c in cols)}</tr>{body}</table>
+    <div class="section-label">Agreement</div><div class="big">{fmt(agree, pct=True)}</div>
+    <div class="note">of {fmt(a2["agreement_n"])} draws (outlined cells)</div></div>
+</div>
+<div class="grid halves" style="margin-top:18px">
+  <div class="card"><h2>Limitations</h2><ul>
+    <li>Hospital / ICU patients, short follow-up</li>
+    <li>Symptoms come from billing codes</li>
+    <li>Risk estimate is a placeholder</li>
+  </ul></div>
+  <div class="card"><h2>Next steps</h2><ul>
+    <li>Train the gray-zone risk model</li>
+    <li>Test on outpatient data (MIMIC-IV)</li>
+    <li>Add symptoms from clinical notes</li>
+  </ul></div>
+</div>"""
+
+
+
+def render(query: str) -> str:
+    q = parse_qs(query, keep_blank_values=True)
+    tab = q.get("tab", [""])[0]
+    if not tab:  # back-compat: ?arm=1 / ?arm=2
+        tab = {"1": "arm1", "2": "arm2"}.get(q.get("arm", [""])[0], "overview")
+    summary = load_summary()
+    body = {"arm1": lambda: arm1_tab(q, summary), "arm2": lambda: arm2_tab(q),
+            "cohort": lambda: cohort_tab(summary)}.get(tab, lambda: overview(summary))()
+    return page(tab if tab in dict(TABS) else "overview", body, summary)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -92,6 +423,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
 
 
 if __name__ == "__main__":

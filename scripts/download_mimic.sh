@@ -1,9 +1,3 @@
-#!/usr/bin/env bash
-# Full MIMIC-IV (credentialed). Requires an approved PhysioNet account that has
-# signed the MIMIC-IV data use agreement. Only hosp/ is needed (~8 GB); pass
-# --all to also fetch icu/.
-#
-#   PHYSIONET_USER=yourname scripts/download_mimic.sh
 set -euo pipefail
 VERSION="${MIMIC_VERSION:-3.1}"
 : "${PHYSIONET_USER:?set PHYSIONET_USER to your PhysioNet username}"

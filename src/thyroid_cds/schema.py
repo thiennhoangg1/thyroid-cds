@@ -52,9 +52,6 @@ def validate_columns(table: str, columns: list[str]) -> None:
     if missing:
         raise SchemaError(f"{table}: missing required columns {sorted(missing)}")
 
-
-# --- Processed-table contracts ---------------------------------------------
-
 PROCESSED_SCHEMAS: dict[str, dict[str, type[pl.DataType] | pl.DataType]] = {
     "thyroid_labs": {
         "subject_id": pl.Int64, "hadm_id": pl.Int64, "charttime": pl.Datetime,

@@ -5,8 +5,8 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-import arms
 from app import render
+from thyroid_cds import arms
 
 
 @pytest.mark.parametrize("kwargs, route", [
@@ -40,7 +40,15 @@ def test_arm2_direction(kwargs, direction):
     assert arms.arm2(**kwargs)["direction"] == direction
 
 
+def test_arm1_trace_ends_at_route():
+    steps, route = arms.arm1_trace(7.0, None)
+    assert route == "gray_zone_needs_ft4"
+    assert steps[-1] == ("Free T4 on file?", False)
+
+
 def test_page_renders():
-    assert "gray_zone" in render("arm=1&tsh=7&ft4=1.2")
+    assert "Subclinical hypothyroidism" in render("arm=1&tsh=7&ft4=1.2")
     assert "consider increase" in render("arm=2&tsh=8")
     assert "valid TSH" in render("arm=2&tsh=")
+    for tab in ("overview", "arm1", "arm2", "cohort"):
+        assert "Thyroid CDS" in render(f"tab={tab}")

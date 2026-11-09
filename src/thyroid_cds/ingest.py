@@ -1,7 +1,6 @@
 """Stream raw MIMIC-IV csv.gz files into small, filtered Parquet extracts.
 
-Full MIMIC-IV labevents is ~120M rows (~18 GB uncompressed), so we never load
-it whole: pyarrow reads it in batches and we keep only thyroid-relevant rows.
+Full MIMIC-IV labevents is ~120M rows (~18 GB uncompressed)
 """
 
 from __future__ import annotations

@@ -57,14 +57,18 @@ def clean_labs(labevents: pl.LazyFrame | pl.DataFrame) -> pl.DataFrame:
         .with_columns(
             value=pl.coalesce(pl.col("valuenum"), v_val, v_com),
             censored=pl.when(pl.col("valuenum").is_not_null()).then(None).otherwise(pl.coalesce(c_val, c_com)),
-            unit=pl.coalesce(pl.col("valueuom"), pl.col("expected_unit")),
+            unit=pl.coalesce(
+                pl.col("valueuom").str.strip_chars().str.to_lowercase()
+                .replace_strict(config.UNIT_ALIASES, default=pl.col("valueuom")),
+                pl.col("expected_unit"),
+            ),
             ref_low=pl.coalesce(pl.col("ref_range_lower"), pl.col("def_lo")),
             ref_high=pl.coalesce(pl.col("ref_range_upper"), pl.col("def_hi")),
             outpatient=pl.col("hadm_id").is_null(),
         )
         .with_columns(
             qc_flag=pl.when(pl.col("value").is_null()).then(pl.lit("unparsed"))
-            .when(pl.col("unit") != pl.col("expected_unit")).then(pl.lit("unit_mismatch"))
+            .when(pl.col("unit").str.to_lowercase() != pl.col("expected_unit").str.to_lowercase()).then(pl.lit("unit_mismatch"))
             .when(~pl.col("value").is_between(pl.col("plaus_lo"), pl.col("plaus_hi"))).then(pl.lit("implausible"))
             .otherwise(pl.lit("ok"))
         )

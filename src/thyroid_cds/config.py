@@ -1,10 +1,11 @@
 """Code lists, item IDs and clinical thresholds.
 
-Item IDs were verified against MIMIC-IV v2.2 `hosp/d_labitems`. If you switch
-dataset versions, re-run `python -m thyroid_cds.build --list-items` to confirm.
+Item IDs were verified against MIMIC-IV v2.2 `hosp/d_labitems` and MIMIC-III v1.4
+`D_LABITEMS` (MIMIC-IV kept the MIMIC-III lab item IDs). If you switch dataset
+versions, re-run `python -m thyroid_cds.build --list-items` to confirm.
 """
 
-# --- Labs (MIMIC-IV hosp/labevents itemid -> canonical name) ---------------
+# --- Labs (labevents itemid -> canonical name) -----------------------------
 LAB_ITEMS: dict[int, str] = {
     50993: "tsh",            # Thyroid Stimulating Hormone, uIU/mL
     50995: "free_t4",        # Thyroxine (T4), Free, ng/dL
@@ -22,6 +23,11 @@ EXPECTED_UNITS: dict[str, str] = {
     "total_t3": "ng/dL",
     "tpo_ab": "IU/mL",
     "tg_ab": "IU/mL",
+}
+
+# Spellings of the expected unit seen in the wild (compared case-insensitively).
+UNIT_ALIASES: dict[str, str] = {
+    "uu/ml": "uIU/mL",       # MIMIC-III TSH
 }
 
 # Physiologically plausible bounds; values outside are treated as entry errors.
@@ -42,7 +48,7 @@ DEFAULT_REF_RANGE: dict[str, tuple[float, float]] = {
     "tg_ab": (0.0, 40.0),
 }
 
-# --- Medications (hosp/prescriptions.drug, case-insensitive regex) ---------
+# --- Medications (prescriptions.drug, case-insensitive regex) --------------
 THYROID_REPLACEMENT_RE = r"(?i)levothyrox|synthroid|levoxyl|unithroid|tirosint|liothyronine|cytomel|^thyroid$|armour thyroid"
 LEVOTHYROXINE_RE = r"(?i)levothyrox|synthroid|levoxyl|unithroid|tirosint"
 ANTITHYROID_RE = r"(?i)methimazole|propylthiouracil|tapazole"
@@ -57,8 +63,7 @@ PREGNANCY_DX_PREFIXES = {
     10: ("O", "Z33", "Z34", "Z3A", "Z36", "Z39"),
 }
 
-# Symptom *proxy* from coded diagnoses. MIMIC has no structured thyroid
-# symptom score; replace with NLP over MIMIC-IV-Note when that access is granted.
+# Symptom proxy from coded diagnoses: MIMIC has no structured thyroid symptom score.
 HYPO_SYMPTOM_PREFIXES = {
     9: ("7807", "7831", "5640", "7040", "2780"),  # fatigue, wt gain, constipation, alopecia, obesity
     10: ("R53", "R635", "K590", "L65", "R6889", "E66"),
@@ -67,6 +72,9 @@ HYPER_SYMPTOM_PREFIXES = {
     9: ("7850", "7851", "78321", "7810", "78052"),  # tachycardia, palpitations, wt loss, tremor, insomnia
     10: ("R000", "R002", "R634", "R251", "G470", "I48"),
 }
+
+# --- Cohorts -------------------------------------------------------------------
+MIN_AGE = 18              # MIMIC-III includes neonates; guidelines here are adult-only
 
 # --- Arm 1 routing thresholds (TSH in uIU/mL) ------------------------------
 TSH_TREAT_HIGH = 10.0     # TSH > 10 -> guideline pathway (overt / treat)

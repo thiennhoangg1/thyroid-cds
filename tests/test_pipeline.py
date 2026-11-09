@@ -9,6 +9,7 @@ from thyroid_cds.labs import clean_labs
 from thyroid_cds.routing import route_patient
 
 DEMO = Path(__file__).resolve().parents[1] / "data/raw/mimic-iv-demo/2.2"
+DEMO3 = Path(__file__).resolve().parents[1] / "data/raw/mimic-iii-demo/1.4"
 
 
 def T(s):
@@ -26,7 +27,6 @@ def labevents(rows):
     )
 
 
-# --- labs -------------------------------------------------------------------
 
 def test_censored_values_parsed_from_value_and_comments():
     df = clean_labs(labevents([
@@ -49,7 +49,6 @@ def test_qc_flags():
     assert df["ref_high"][0] == 4.2  # default reference range filled
 
 
-# --- routing ------------------------------------------------------------------
 
 @pytest.mark.parametrize("kwargs, route", [
     (dict(tsh=7.0, free_t4=1.2, pregnant=True), "pregnancy_ata"),
@@ -67,7 +66,6 @@ def test_routing(kwargs, route):
     assert route_patient(**kwargs) == route
 
 
-# --- cohorts ------------------------------------------------------------------
 
 @pytest.fixture
 def tiny():
@@ -112,6 +110,7 @@ def test_arm2_dose_direction_and_timing(tiny):
     assert a2["index_time"].to_list() == [T("2150-03-01"), T("2150-06-01")]
     first = a2.row(0, named=True)
     assert first["current_dose_mcg"] == 50 and first["dose_direction"] == "rose"
+    assert first["weeks_since_dose_change"] is None   # first order may be a continued home dose
     assert first["retest_days"] == pytest.approx(92)
     second = a2.row(1, named=True)
     assert second["weeks_since_dose_change"] == pytest.approx(61 / 7)
@@ -135,3 +134,47 @@ def test_demo_end_to_end(tmp_path):
     # No patient appears in both Arm 2 splits.
     a2 = t["arm2_events"]
     assert a2.group_by("subject_id").agg(pl.col("split").n_unique())["split"].max() == 1
+
+
+
+def test_mimic3_reshape_matches_mimic4_columns(tmp_path):
+    from thyroid_cds.mimic3 import extract_all
+    (tmp_path / "raw").mkdir()
+    files = {
+        "PATIENTS.csv": "ROW_ID,SUBJECT_ID,GENDER,DOB,DOD\n1,1,F,2100-06-01 00:00:00,\n2,2,M,1850-01-01 00:00:00,\n",
+        "ADMISSIONS.csv": "SUBJECT_ID,HADM_ID,ADMITTIME,DISCHTIME,ETHNICITY,INSURANCE\n"
+                          "1,10,2150-01-01 00:00:00,2150-01-05 00:00:00,WHITE,Medicare\n"
+                          "2,20,2150-01-01 00:00:00,2150-01-05 00:00:00,ASIAN,Private\n",
+        "D_LABITEMS.csv": "ITEMID,LABEL,FLUID,CATEGORY\n50993,Thyroid Stimulating Hormone,Blood,Chemistry\n",
+        "DIAGNOSES_ICD.csv": "SUBJECT_ID,HADM_ID,SEQ_NUM,ICD9_CODE\n1,10,1,2449\n2,20,1,\n",
+        "LABEVENTS.csv": "ROW_ID,SUBJECT_ID,HADM_ID,ITEMID,CHARTTIME,VALUE,VALUENUM,VALUEUOM,FLAG\n"
+                         "1,1,,50993,2150-02-01 00:00:00,6.1,6.1,uU/ML,abnormal\n"
+                         "2,1,,50868,2150-02-01 00:00:00,12,12,mEq/L,\n",
+        "PRESCRIPTIONS.csv": "SUBJECT_ID,HADM_ID,STARTDATE,ENDDATE,DRUG,DOSE_VAL_RX,DOSE_UNIT_RX,ROUTE\n"
+                             "1,10,2150-01-02 00:00:00,2150-01-04 00:00:00,Levothyroxine Sodium,50,mcg,PO\n"
+                             "1,10,2150-01-02 00:00:00,2150-01-04 00:00:00,Heparin,5000,UNIT,SC\n",
+    }
+    for name, text in files.items():
+        (tmp_path / "raw" / name).write_text(text)
+    counts = extract_all(tmp_path / "raw", tmp_path / "x", log=lambda *_: None)
+    assert counts["labevents"] == 1 and counts["prescriptions"] == 1 and counts["diagnoses_icd"] == 1
+
+    pts = pl.read_parquet(tmp_path / "x/patients.parquet").sort("subject_id")
+    assert pts["anchor_age"].to_list() == [49, 91]      # >89 obfuscated DOB is capped
+    assert pts["anchor_year"].to_list() == [2150, 2150]
+    dx = pl.read_parquet(tmp_path / "x/diagnoses_icd.parquet")
+    assert dx.row(0, named=True) == {"subject_id": 1, "hadm_id": 10, "seq_num": 1, "icd_code": "2449", "icd_version": 9}
+    labs = clean_labs(pl.read_parquet(tmp_path / "x/labevents.parquet"))
+    assert labs["qc_flag"].to_list() == ["ok"] and labs["unit"][0] == "uIU/mL"
+
+
+@pytest.mark.skipif(not DEMO3.exists(), reason="MIMIC-III demo not downloaded (scripts/download_demo.sh)")
+def test_mimic3_demo_end_to_end(tmp_path):
+    from thyroid_cds.mimic3 import extract_all
+    from thyroid_cds.summary import build_summary
+    extract_all(DEMO3, tmp_path / "extracts", log=lambda *_: None)
+    t = build_all(tmp_path / "extracts", tmp_path)
+    assert t["arm1_cohort"].height > 0 and t["arm1_cohort"]["age"].min() >= 18
+    s = build_summary(t, "MIMIC-III demo", 100)
+    assert s["funnel"]["patients"] == 100
+    assert s["funnel"]["arm2_patients"] is None          # < 11 is suppressed
