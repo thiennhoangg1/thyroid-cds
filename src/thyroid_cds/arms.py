@@ -1,11 +1,6 @@
-"""Arm 1 (new/undiagnosed) and Arm 2 (on levothyroxine) decision logic.
-
-Standard library only, so the web app runs without the data pipeline installed.
-Neither arm ever returns a numeric dose. Thresholds match `config`; the gray-zone
-risk is a placeholder from published base rates until a trained model replaces it.
-"""
-
 from __future__ import annotations
+
+import math
 
 # TSH in uIU/mL, Free T4 in ng/dL
 TSH_TREAT_HIGH = 10.0
@@ -99,3 +94,53 @@ def arm2(tsh: float, weeks_since_dose_change: float | None = None, pregnant: boo
                            "Consider decreasing dose; recheck 6-8 weeks after any change."}
     return {"direction": "hold", "retest_weeks": 26, "tone": "ok",
             "message": f"TSH within target ({lo}-{hi}). Continue current dose; recheck in 6-12 months."}
+
+
+def arm2_risk(model: dict, tsh: float, prev_tsh: float | None = None, dose_mcg: float | None = None,
+              age: float | None = None, outpatient: bool = True) -> dict:
+    """Score the trained Arm 2 logistic regression (exported by `thyroid_cds.train`).
+
+    Returns the probability that the *next* TSH lands outside the target range, plus each
+    input's contribution in log-odds relative to an average patient in the training data.
+    """
+    lo, hi = model["target"]
+    lg = math.log10
+
+    def off(v):
+        return None if v is None else max(lg(v) - lg(hi), lg(lo) - lg(v), 0.0)
+
+    raw = {
+        "tsh_above_target": max(lg(tsh) - lg(hi), 0.0),
+        "tsh_below_target": max(lg(lo) - lg(tsh), 0.0),
+        "prev_tsh_off_target": off(prev_tsh),
+        "current_dose_mcg": dose_mcg,
+        "age": age,
+        "outpatient": 1.0 if outpatient else 0.0,
+    }
+    feats = model["features"]
+    values = [raw[f] if raw.get(f) is not None else model["impute"][i] for i, f in enumerate(feats)]
+    values += [1.0 if raw.get(f) is None else 0.0 for f in model["indicators"]]
+    names = feats + [f + "__missing" for f in model["indicators"]]
+    contrib: dict[str, float] = {}
+    z = model["intercept"]
+    for i, (name, v) in enumerate(zip(names, values)):
+        c = model["coef"][i] * (v - model["mean"][i]) / model["scale"][i]
+        z += c
+        base = name.removesuffix("__missing")
+        contrib[base] = contrib.get(base, 0.0) + c
+    p = 1 / (1 + math.exp(-z))
+    drivers = sorted(((model["labels"].get(k, k), c) for k, c in contrib.items()), key=lambda kv: -abs(kv[1]))
+    return {"risk": p, "drivers": drivers}
+
+
+def arm1_risk_model(model: dict, tsh: float, age: float | None = None, female: bool | None = None,
+                    tpo_positive: bool = False) -> float:
+    """2-year progression risk from the MIMIC-trained Cox model (exported by `thyroid_cds.train`).
+
+    Unknown age/sex fall back to the training mean (zero contribution).
+    """
+    x = {"log2_tsh": math.log2(tsh), "age10": None if age is None else age / 10,
+         "female": None if female is None else float(female), "tpo_positive": float(tpo_positive)}
+    lp = sum(c * ((x[f] if x[f] is not None else m) - m)
+             for f, c, m in zip(model["features"], model["coef"], model["mean"]))
+    return 1 - model["baseline_survival_2y"] ** math.exp(lp)

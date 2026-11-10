@@ -1,11 +1,3 @@
-"""Pipeline entry point.
-
-    python -m thyroid_cds.build --mimic-root data/raw/mimiciii/1.4          # MIMIC-III
-    python -m thyroid_cds.build --mimic-root data/raw/mimic-iv-demo/2.2     # MIMIC-IV demo
-
-The source (MIMIC-III vs MIMIC-IV) is detected from the directory layout.
-"""
-
 from __future__ import annotations
 
 import argparse

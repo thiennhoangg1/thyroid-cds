@@ -178,3 +178,28 @@ def test_mimic3_demo_end_to_end(tmp_path):
     s = build_summary(t, "MIMIC-III demo", 100)
     assert s["funnel"]["patients"] == 100
     assert s["funnel"]["arm2_patients"] is None          # < 11 is suppressed
+
+
+def test_arm2_next_tsh_and_trajectory(tiny):
+    a2 = build_arm2(tiny["labs"], tiny["events"], levothyroxine_doses(tiny["rx"]), tiny["demo"]).sort("index_time")
+    first, second = a2.row(0, named=True), a2.row(1, named=True)
+    assert first["next_tsh"] == 3.0 and first["prev_tsh"] == 6.0 and first["n_prior_tsh"] == 1
+    assert second["next_tsh"] is None and second["prev_tsh"] == 12.0
+
+
+def test_arm1_time_to_event(tiny):
+    row = build_arm1(tiny["labs"], tiny["events"], tiny["rx"], tiny["demo"]).row(0, named=True)
+    # Levothyroxine on 2150-01-02 comes before TSH 12 on 2150-03-01: event at day 215.
+    assert row["event"] and row["tte_days"] == pytest.approx(215)
+
+
+def test_add_context_flags_only_prior_interfering_drugs():
+    from thyroid_cds.cohort import add_context
+    df = pl.DataFrame({"subject_id": [1, 1], "index_time": [T("2150-01-10"), T("2150-06-01")]})
+    rx = pl.DataFrame({"subject_id": [1, 1], "starttime": [T("2150-01-05"), T("2150-01-20")],
+                       "stoptime": [T("2150-01-08"), T("2150-01-25")], "drug": ["Amiodarone HCl", "Prednisone"]})
+    icu = pl.DataFrame({"subject_id": [1], "hadm_id": [1], "intime": [T("2150-01-09")], "outtime": [T("2150-01-12")]})
+    out = add_context(df, rx, icu).sort("index_time")
+    assert out["rx_amiodarone"].to_list() == [True, False]     # started 5 days before the first draw only
+    assert out["rx_glucocorticoid"].to_list() == [False, False]  # prednisone starts after draw 1, ends long before draw 2
+    assert out["in_icu"].to_list() == [True, False]

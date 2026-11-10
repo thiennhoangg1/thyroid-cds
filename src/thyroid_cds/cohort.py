@@ -1,10 +1,3 @@
-"""Build the Arm 1 and Arm 2 analysis tables from the filtered extracts.
-
-Leakage rule used throughout: a diagnosis is only "known" at its admission's
-discharge time, and a medication from its order start time. Features use
-information strictly before the index lab; labels use information after it.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -138,7 +131,11 @@ def _features_at_index(
 def build_arm1(labs: pl.DataFrame, events: pl.DataFrame, doses_any: pl.DataFrame, demo: pl.DataFrame) -> pl.DataFrame:
     """First TSH for each patient with no prior thyroid diagnosis or thyroid medication."""
     panels = wide_panels(labs).rename({"charttime": "index_time"})
-    first_rx = doses_any.group_by("subject_id").agg(first_rx=pl.col("starttime").min().cast(pl.Datetime("us")))
+    first_rx = doses_any.group_by("subject_id").agg(
+        first_rx=pl.col("starttime").min().cast(pl.Datetime("us")),
+        first_replacement=pl.col("starttime").filter(pl.col("drug").str.contains(config.THYROID_REPLACEMENT_RE))
+        .min().cast(pl.Datetime("us")),
+    )
 
     feats = _features_at_index(panels, events, labs, demo).join(first_rx, on="subject_id", how="left")
     new_pts = feats.filter(
@@ -158,6 +155,7 @@ def build_arm1(labs: pl.DataFrame, events: pl.DataFrame, doses_any: pl.DataFrame
             max_tsh_window=pl.col("value").filter(
                 pl.col("charttime") <= pl.col("index_time").dt.offset_by(PROGRESSION_WINDOW)).max(),
             followup_days=(pl.col("charttime").max() - pl.col("index_time").first()).dt.total_days(),
+            first_overt_time=pl.col("charttime").filter(pl.col("value") > config.TSH_TREAT_HIGH).min(),
         )
     )
     out = (
@@ -171,7 +169,18 @@ def build_arm1(labs: pl.DataFrame, events: pl.DataFrame, doses_any: pl.DataFrame
             progressed_2y=(pl.col("max_tsh_window").fill_null(0) > config.TSH_TREAT_HIGH)
             | pl.col("started_rx_window"),
             route=route_expr(),
+            # Time-to-event view of the same outcome: progression = first TSH > 10 or first
+            # thyroid-hormone order; otherwise censored at the last TSH we saw. Patients never
+            # retested are censored at day 0 instead of being counted as "did not progress".
+            event_time=pl.min_horizontal("first_overt_time", "first_replacement"),
         )
+        .with_columns(
+            event=pl.col("event_time").is_not_null(),
+            tte_days=pl.when(pl.col("event_time").is_not_null())
+            .then((pl.col("event_time") - pl.col("index_time")).dt.total_hours() / 24)
+            .otherwise(pl.col("followup_days").cast(pl.Float64)),
+        )
+        .drop("event_time", "first_overt_time")
         .sort("subject_id")
     )
     return validate_frame("arm1_cohort", out)
@@ -203,14 +212,23 @@ def build_arm2(labs: pl.DataFrame, events: pl.DataFrame, doses: pl.DataFrame, de
         left_on="index_time", right_on="next_time", by="subject_id",
         strategy="forward", tolerance=NEXT_DOSE_WINDOW, allow_exact_matches=False, check_sortedness=False,
     )
-    nxt_tsh = tsh.with_columns(
-        next_tsh_time=pl.col("index_time").shift(-1).over("subject_id")
-    ).select("subject_id", "index_time", "next_tsh_time")
+    traj = tsh.with_columns(
+        next_tsh_time=pl.col("index_time").shift(-1).over("subject_id"),
+        next_tsh=pl.col("tsh").shift(-1).over("subject_id"),
+        prev_tsh=pl.col("tsh").shift(1).over("subject_id"),
+        days_since_prev_tsh=(pl.col("index_time") - pl.col("index_time").shift(1).over("subject_id"))
+        .dt.total_hours() / 24,
+        n_prior_tsh=pl.int_range(pl.len()).over("subject_id").cast(pl.Int64),
+    ).select("subject_id", "index_time", "next_tsh_time", "next_tsh", "prev_tsh", "days_since_prev_tsh",
+             "n_prior_tsh")
+    ft4 = wide_panels(labs).select("subject_id", pl.col("charttime").alias("index_time"), "free_t4").unique(
+        subset=["subject_id", "index_time"], keep="first")
 
     feats = _features_at_index(on_tx, events, labs, demo).filter(pl.col("age") >= config.MIN_AGE)
     out = (
         feats.join(nxt_dose, on=["subject_id", "index_time"], how="left")
-        .join(nxt_tsh, on=["subject_id", "index_time"], how="left")
+        .join(traj, on=["subject_id", "index_time"], how="left")
+        .join(ft4, on=["subject_id", "index_time"], how="left")
         .with_columns(
             weeks_since_dose_change=(pl.col("index_time") - pl.col("last_change_time")).dt.total_hours() / (24 * 7),
             dose_direction=pl.when(pl.col("next_dose_mcg").is_null()).then(None)
@@ -226,6 +244,42 @@ def build_arm2(labs: pl.DataFrame, events: pl.DataFrame, doses: pl.DataFrame, de
     return validate_frame("arm2_events", out)
 
 
+def add_context(df: pl.DataFrame, prescriptions: pl.DataFrame, icustays: pl.DataFrame | None) -> pl.DataFrame:
+    """Flag each TSH draw with interfering drugs and whether it was drawn in the ICU.
+
+    A drug counts if an order was active at index_time or started within
+    INTERFERING_LOOKBACK before it. Only information up to index_time is used.
+    """
+    keys = df.select("subject_id", "index_time").unique()
+    lookback = "-" + config.INTERFERING_LOOKBACK
+    rx = prescriptions.select(
+        "subject_id", pl.col("starttime").cast(pl.Datetime("us")), pl.col("stoptime").cast(pl.Datetime("us")),
+        *[pl.col("drug").str.contains(rx).fill_null(False).alias(name) for name, rx in config.INTERFERING_DRUGS.items()],
+    ).filter(pl.any_horizontal(list(config.INTERFERING_DRUGS)))
+    flags = (
+        keys.join(rx, on="subject_id", how="inner")
+        .filter(
+            (pl.col("starttime") <= pl.col("index_time"))
+            & ((pl.col("starttime") >= pl.col("index_time").dt.offset_by(lookback))
+               | (pl.col("stoptime") >= pl.col("index_time").dt.truncate("1d")))
+        )
+        .group_by("subject_id", "index_time")
+        .agg(pl.col(list(config.INTERFERING_DRUGS)).any())
+    )
+    out = df.join(flags, on=["subject_id", "index_time"], how="left").with_columns(
+        pl.col(list(config.INTERFERING_DRUGS)).fill_null(False))
+
+    if icustays is None or icustays.is_empty():
+        return out.with_columns(in_icu=pl.lit(None, pl.Boolean))
+    icu = (
+        keys.join(icustays.select("subject_id", pl.col("intime").cast(pl.Datetime("us")),
+                                  pl.col("outtime").cast(pl.Datetime("us"))), on="subject_id", how="inner")
+        .filter(pl.col("index_time").is_between(pl.col("intime"), pl.col("outtime")))
+        .select("subject_id", "index_time", in_icu=pl.lit(True)).unique()
+    )
+    return out.join(icu, on=["subject_id", "index_time"], how="left").with_columns(pl.col("in_icu").fill_null(False))
+
+
 def build_all(extract_dir: Path, out_dir: Path) -> dict[str, pl.DataFrame]:
     x = load_extracts(extract_dir)
     labs = clean_labs(x["labevents"])
@@ -236,12 +290,13 @@ def build_all(extract_dir: Path, out_dir: Path) -> dict[str, pl.DataFrame]:
         | pl.col("drug").str.contains(config.ANTITHYROID_RE)
     )
     doses = levothyroxine_doses(x["prescriptions"])
+    icu = x.get("icustays")
 
     tables = {
         "thyroid_labs": labs,
         "levothyroxine_doses": doses,
-        "arm1_cohort": build_arm1(labs, events, all_thyroid_rx, demo),
-        "arm2_events": build_arm2(labs, events, doses, demo),
+        "arm1_cohort": add_context(build_arm1(labs, events, all_thyroid_rx, demo), x["prescriptions"], icu),
+        "arm2_events": add_context(build_arm2(labs, events, doses, demo), x["prescriptions"], icu),
     }
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)

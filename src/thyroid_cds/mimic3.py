@@ -1,17 +1,3 @@
-"""MIMIC-III v1.4 adapter: write the same Parquet extracts that `ingest.extract_all`
-produces from MIMIC-IV, so `cohort.build_all` runs unchanged on either source.
-
-Differences bridged here:
-  * Files are flat and upper-case (LABEVENTS.csv.gz), columns upper-case in the
-    full release and lower-case in the demo -- matched case-insensitively.
-  * PATIENTS has DOB instead of anchor_age/anchor_year. We anchor each patient at
-    their first admission; ages > 89 are obfuscated in MIMIC-III (DOB shifted
-    ~300 years back), so the anchor age is capped at 91 as in MIMIC-IV.
-  * DIAGNOSES_ICD is ICD-9 only (icd9_code -> icd_code, icd_version = 9).
-  * LABEVENTS has no reference-range or comment columns (defaults fill in later).
-  * PRESCRIPTIONS has STARTDATE/ENDDATE (dates) and no doses_per_24_hrs.
-"""
-
 from __future__ import annotations
 
 import gzip
@@ -47,11 +33,14 @@ RAW3: dict[str, dict[str, pa.DataType]] = {
         "subject_id": pa.int64(), "hadm_id": pa.int64(), "startdate": _ts, "enddate": _ts,
         "drug": pa.string(), "dose_val_rx": pa.string(), "dose_unit_rx": pa.string(), "route": pa.string(),
     },
+    # Optional: used to flag TSH drawn during an ICU stay (non-thyroidal illness).
+    "icustays": {"subject_id": pa.int64(), "hadm_id": pa.int64(), "intime": _ts, "outtime": _ts},
 }
+OPTIONAL = {"icustays"}
 
 
 def is_mimic3(root: Path) -> bool:
-    return not (Path(root) / "hosp").is_dir() and _find(Path(root), "labevents") is not None
+    return not (Path(root) / "hosp").is_dir() and _find(Path(root), "patients") is not None
 
 
 def _find(root: Path, table: str) -> Path | None:
@@ -130,22 +119,27 @@ def to_mimic4(raw: dict[str, pl.DataFrame]) -> dict[str, pl.DataFrame]:
         "subject_id", "hadm_id", pl.col("startdate").alias("starttime"), pl.col("enddate").alias("stoptime"),
         "drug", "dose_val_rx", "dose_unit_rx", doses_per_24_hrs=null_f, route="route",
     )
-    return {"patients": patients, "admissions": admissions, "d_labitems": raw["d_labitems"],
-            "diagnoses_icd": diagnoses, "labevents": labevents, "prescriptions": prescriptions}
+    out = {"patients": patients, "admissions": admissions, "d_labitems": raw["d_labitems"],
+           "diagnoses_icd": diagnoses, "labevents": labevents, "prescriptions": prescriptions}
+    if "icustays" in raw:
+        out["icustays"] = raw["icustays"]
+    return out
 
 
 def extract_all(mimic_root: Path, out_dir: Path, log=print) -> dict[str, int]:
     """MIMIC-III counterpart of `ingest.extract_all`."""
     mimic_root, out_dir = Path(mimic_root), Path(out_dir)
     item_ids = pa.array(list(config.LAB_ITEMS), pa.int64())
-    drug_re = "(?i)" + "|".join(
-        p.removeprefix("(?i)") for p in (config.THYROID_REPLACEMENT_RE, config.ANTITHYROID_RE))
+    drug_re = config.EXTRACT_DRUG_RE
     filters = {
         "labevents": lambda b: pc.fill_null(pc.is_in(b["itemid"], item_ids), False),
         "prescriptions": lambda b: _regex_mask(b["drug"], drug_re),
     }
     raw = {}
     for table in RAW3:
+        if table in OPTIONAL and _find(mimic_root, table) is None:
+            log(f"  {table:<14} not found, skipped")
+            continue
         log(f"  {table:<14} reading")
         raw[table] = read_table(mimic_root, table, filters.get(table))
     out_dir.mkdir(parents=True, exist_ok=True)

@@ -1,10 +1,3 @@
-"""Aggregate, display-safe statistics for the web app's Cohort tab.
-
-Only counts and rates leave this module, never row-level data. Counts of 1-10
-are suppressed (written as null, shown as "<11"), following the usual small-cell
-rule for presenting PhysioNet data.
-"""
-
 from __future__ import annotations
 
 import json

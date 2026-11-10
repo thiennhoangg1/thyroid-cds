@@ -23,9 +23,10 @@ sys.path.insert(0, str(ROOT / "src"))
 from thyroid_cds import arms  # noqa: E402  (stdlib-only module)
 
 SUMMARY_PATH = Path(os.environ.get("THYROID_SUMMARY", ROOT / "data/processed/summary.json"))
+RESULTS_DIR = Path(os.environ.get("THYROID_RESULTS", SUMMARY_PATH.parent / "results"))
 
 TABS = [("overview", "Overview"), ("arm1", "Arm 1 · New patient"), ("arm2", "Arm 2 · On levothyroxine"),
-        ("cohort", "Cohort data")]
+        ("cohort", "Cohort data"), ("results", "Model results")]
 
 ARM1_EXAMPLES = [
     ("Subclinical, TPO+", dict(tsh=7.2, ft4=1.1, tpo="on")),
@@ -35,9 +36,10 @@ ARM1_EXAMPLES = [
     ("Suppressed + symptoms", dict(tsh=0.03, ft4=2.4, symptomatic="on")),
 ]
 ARM2_EXAMPLES = [
-    ("Under-replaced", dict(tsh=8.4, weeks=10)),
-    ("Over-replaced", dict(tsh=0.08, weeks=12)),
-    ("On target", dict(tsh=1.9, weeks=30)),
+    ("Under-replaced", dict(tsh=8.4, prev=6.0, dose=75, age=62, weeks=10, outpatient="on")),
+    ("Over-replaced", dict(tsh=0.08, prev=0.2, dose=175, age=71, weeks=12, outpatient="on")),
+    ("On target, stable", dict(tsh=1.9, prev=2.2, dose=100, age=55, weeks=30, outpatient="on")),
+    ("On target, unstable", dict(tsh=3.8, prev=14, dose=50, age=48, weeks=9, outpatient="on")),
     ("Too soon to tell", dict(tsh=7, weeks=3)),
     ("Pregnant", dict(tsh=3, pregnant="on")),
 ]
@@ -98,6 +100,8 @@ label { display: block; font-size: 13px; color: var(--text-2); margin: 0 0 14px;
 label .hint { color: var(--muted); }
 input[type=number] { display: block; width: 100%; margin-top: 5px; padding: 10px 12px; font: inherit; color: var(--text);
   background: var(--surface); border: 1px solid var(--border); border-radius: 9px; }
+select { display: block; width: 100%; margin-top: 5px; padding: 10px 12px; font: inherit; color: var(--text);
+  background: var(--surface); border: 1px solid var(--border); border-radius: 9px; }
 input[type=number]:focus { outline: 2px solid var(--accent); outline-offset: -1px; border-color: transparent; }
 .check { display: flex; align-items: center; gap: 9px; color: var(--text); font-size: 14px; margin-bottom: 10px; }
 .check input { width: 16px; height: 16px; accent-color: var(--accent); }
@@ -132,6 +136,17 @@ code { font: 12px ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--m
 .section-label { font-size: 11.5px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; margin: 18px 0 8px; }
 .meter { height: 10px; border-radius: 6px; background: var(--surface-2); overflow: hidden; margin: 8px 0 6px; }
 .meter i { display: block; height: 100%; background: var(--accent); border-radius: 0 4px 4px 0; }
+.drivers { display: grid; gap: 6px; }
+.drv { display: grid; grid-template-columns: minmax(0, 1fr) 120px 48px; gap: 10px; align-items: center; font-size: 13px; color: var(--text-2); }
+.drv b { font-variant-numeric: tabular-nums; text-align: right; font-weight: 600; color: var(--text); }
+.drv-bar { position: relative; height: 8px; background: var(--surface-2); border-radius: 4px; }
+.drv-bar i { position: absolute; top: 0; height: 100%; border-radius: 4px; }
+.drv-bar i.up { left: 50%; background: var(--review); }
+.drv-bar i.down { right: 50%; background: var(--ok); }
+.figs { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin-top: 18px; }
+.figs img { width: 100%; height: auto; border-radius: 10px; background: #fff; }
+@media (max-width: 820px) { .figs { grid-template-columns: 1fr; } }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
 .big { font-size: 34px; font-weight: 700; letter-spacing: -.03em; line-height: 1.1; }
 .note { color: var(--muted); font-size: 12.5px; }
 .gauge { position: relative; height: 34px; margin: 10px 0 4px; }
@@ -256,7 +271,15 @@ def arm1_tab(q: dict, summary: dict | None) -> str:
     try:
         if "tsh" in q:
             tsh, ft4 = _num(q, "tsh"), _num(q, "ft4")
-            result = arm1_result(arms.arm1(tsh, ft4, "pregnant" in q, "symptomatic" in q, "tpo" in q), summary)
+            age = _num(q, "age")
+            sex = q.get("sex", [""])[0]
+            female = {"F": True, "M": False}.get(sex)
+            r = arms.arm1(tsh, ft4, "pregnant" in q, "symptomatic" in q, "tpo" in q)
+            cox = load_json(RESULTS_DIR / "model/arm1_cox.json")
+            if r["risk_2y"] is not None and cox:
+                r["mimic_risk_2y"] = arms.arm1_risk_model(cox, tsh, age, female, "tpo" in q)
+                r["mimic_model"] = cox
+            result = arm1_result(r, summary)
     except (TypeError, ValueError):
         result = '<div class="empty">Please enter a valid TSH.</div>'
     ck = lambda k: "checked" if k in q else ""
@@ -268,6 +291,8 @@ def arm1_tab(q: dict, summary: dict | None) -> str:
     {chips("arm1", ARM1_EXAMPLES)}
     <label>TSH <span class="hint">uIU/mL</span><input type="number" step="any" min="0" name="tsh" required value="{_val(tsh)}" autofocus></label>
     <label>Free T4 <span class="hint">ng/dL · leave blank if not drawn</span><input type="number" step="any" min="0" name="ft4" value="{_val(ft4)}"></label>
+    <label>Age <span class="hint">years · optional</span><input type="number" step="1" min="18" name="age" value="{esc(q.get("age", [""])[0])}"></label>
+    <label>Sex <span class="hint">optional</span><select name="sex">{"".join(f'<option value="{v}" {"selected" if q.get("sex", [""])[0] == v else ""}>{t}</option>' for v, t in (("", "Unknown"), ("F", "Female"), ("M", "Male")))}</select></label>
     <label class="check"><input type="checkbox" name="pregnant" {ck("pregnant")}> Pregnant</label>
     <label class="check"><input type="checkbox" name="symptomatic" {ck("symptomatic")}> Hyperthyroid symptoms</label>
     <label class="check"><input type="checkbox" name="tpo" {ck("tpo")}> TPO antibody positive</label>
@@ -285,9 +310,19 @@ def arm1_result(r: dict, summary: dict | None) -> str:
     kind = {"guideline": "Guideline pathway", "model": "Risk model", "review": "Clinician review", "ok": "No action"}
     risk = ""
     if r["risk_2y"] is not None:
-        risk = (f'<div class="section-label">Estimated 2-year progression to overt hypothyroidism</div>'
+        mimic = ""
+        if r.get("mimic_risk_2y") is not None:
+            m = r["mimic_model"]
+            mimic = (f'<div class="section-label" style="margin-top:18px">Model trained on MIMIC-III · 2-year progression</div>'
+                     f'<div class="big">{r["mimic_risk_2y"]:.1%}</div>'
+                     f'<div class="meter"><i style="width:{r["mimic_risk_2y"]:.1%}"></i></div>'
+                     f'<div class="note">Cox model on {m["train_patients"]:,} outpatients (held-out C-index '
+                     f'{m["test_c_index"]:.2f}, {m["test_patients"]} test patients; predicted {m["test_mean_predicted_2y"]:.0%} vs. '
+                     f'observed {m["test_observed_km_2y"]:.0%}). Only patients who were retested are included, so this '
+                     f'likely overstates risk.</div>')
+        risk = (f'<div class="section-label">Published estimate · 2-year progression to overt hypothyroidism</div>'
                 f'<div class="big">{r["risk_2y"]:.1%}</div><div class="meter"><i style="width:{r["risk_2y"]:.1%}"></i></div>'
-                f'<div class="note">Placeholder from published rates (Whickham study).</div>')
+                f'<div class="note">Whickham cohort (Vanderpump 1995), general population.</div>{mimic}')
     return f"""<span class="badge t-{r["tone"]}">{kind[r["tone"]]}</span>
 <div class="result-title">{esc(r["title"])}</div>
 <p class="result-msg">{esc(r["message"])}</p>
@@ -295,13 +330,25 @@ def arm1_result(r: dict, summary: dict | None) -> str:
 {risk}"""
 
 
+def load_json(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+
+
 def arm2_tab(q: dict) -> str:
-    tsh = weeks = None
+    tsh = weeks = prev = dose = age = None
     result = '<div class="empty">Pick an example case or enter a TSH.</div>'
+    model = load_json(RESULTS_DIR / "model/arm2_logreg.json")
     try:
         if "tsh" in q:
             tsh, weeks = _num(q, "tsh"), _num(q, "weeks")
-            result = arm2_result(tsh, arms.arm2(tsh, weeks, "pregnant" in q))
+            prev, dose, age = _num(q, "prev"), _num(q, "dose"), _num(q, "age")
+            risk = None
+            if model and "pregnant" not in q:
+                risk = arms.arm2_risk(model, tsh, prev, dose, age, "outpatient" in q)
+            result = arm2_result(tsh, arms.arm2(tsh, weeks, "pregnant" in q), risk, model)
     except (TypeError, ValueError):
         result = '<div class="empty">Please enter a valid TSH.</div>'
     return f"""
@@ -312,6 +359,10 @@ def arm2_tab(q: dict) -> str:
     {chips("arm2", ARM2_EXAMPLES)}
     <label>TSH <span class="hint">uIU/mL</span><input type="number" step="any" min="0" name="tsh" required value="{_val(tsh)}" autofocus></label>
     <label>Weeks since last dose change <span class="hint">blank if unknown</span><input type="number" step="any" min="0" name="weeks" value="{_val(weeks)}"></label>
+    <label>Previous TSH <span class="hint">uIU/mL · blank if none</span><input type="number" step="any" min="0" name="prev" value="{_val(prev)}"></label>
+    <label>Levothyroxine dose <span class="hint">mcg/day</span><input type="number" step="any" min="0" name="dose" value="{_val(dose)}"></label>
+    <label>Age <span class="hint">years</span><input type="number" step="1" min="18" name="age" value="{_val(age)}"></label>
+    <label class="check"><input type="checkbox" name="outpatient" {"checked" if "outpatient" in q or "tsh" not in q else ""}> Outpatient draw</label>
     <label class="check"><input type="checkbox" name="pregnant" {"checked" if "pregnant" in q else ""}> Pregnant</label>
     <button>Evaluate</button>
   </form>
@@ -324,7 +375,26 @@ def _gauge_pos(v: float, lo=0.01, hi=100.0) -> float:
     return 100 * (math.log10(v) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
 
 
-def arm2_result(tsh: float, r: dict) -> str:
+def risk_block(risk: dict | None, model: dict | None) -> str:
+    if not model:
+        return '<div class="note" style="margin-top:14px">No trained model found. Run <code>python -m thyroid_cds.train</code>.</div>'
+    if risk is None:
+        return ""
+    p = risk["risk"]
+    top = max(abs(c) for _, c in risk["drivers"]) or 1
+    rows = "".join(
+        f'<div class="drv"><span>{esc(k)}</span><div class="drv-bar"><i class="{"up" if c > 0 else "down"}" '
+        f'style="width:{50 * abs(c) / top:.0f}%"></i></div><b>{"+" if c > 0 else "−"}{abs(c):.2f}</b></div>'
+        for k, c in risk["drivers"][:4])
+    lo, hi = model["target"]
+    return f"""<div class="section-label" style="margin-top:22px">Model · chance the next TSH is outside {lo}–{hi}</div>
+<div class="big">{p:.0%}</div><div class="meter"><i style="width:{p:.1%}"></i></div>
+<div class="note">Logistic regression trained on MIMIC-III (held-out AUROC {model["test_auroc"]:.2f} vs. {model["rule_auroc"]:.2f}
+for the guideline rule, {model["test_events"]} test draws). Supports, does not replace, the guideline direction.</div>
+<div class="section-label">What moved the estimate (log-odds vs. average patient)</div><div class="drivers">{rows}</div>"""
+
+
+def arm2_result(tsh: float, r: dict, risk: dict | None = None, model: dict | None = None) -> str:
     lo, hi = arms.TSH_TARGET
     a, b = _gauge_pos(lo), _gauge_pos(hi)
     retest = f"~{r['retest_weeks']:g} weeks" if r["retest_weeks"] < 26 else "6–12 months"
@@ -336,7 +406,7 @@ def arm2_result(tsh: float, r: dict) -> str:
   <div class="band" style="left:{a:.1f}%;width:{b - a:.1f}%"></div><div class="dot" style="left:{_gauge_pos(tsh):.1f}%"></div></div>
 <div class="gauge-axis"><span>0.01</span><span>0.1</span><span>1</span><span>10</span><span>100</span></div>
 <div class="section-label">Recheck TSH in</div><div class="big">{retest}</div>
-"""
+{risk_block(risk, model)}"""
 
 
 def cohort_tab(s: dict | None) -> str:
@@ -389,15 +459,108 @@ def cohort_tab(s: dict | None) -> str:
   <div class="card"><h2>Limitations</h2><ul>
     <li>Hospital / ICU patients, short follow-up</li>
     <li>Symptoms come from billing codes</li>
-    <li>Risk estimate is a placeholder</li>
+    <li>Arm 1 progression label is driven by acute illness (see Model results)</li>
   </ul></div>
   <div class="card"><h2>Next steps</h2><ul>
-    <li>Train the gray-zone risk model</li>
+    <li>Validate Arm 2 model on outpatient data (MIMIC-IV / WashU)</li>
     <li>Test on outpatient data (MIMIC-IV)</li>
     <li>Add symptoms from clinical notes</li>
   </ul></div>
 </div>"""
 
+
+
+def external_section() -> str:
+    ev = load_json(RESULTS_DIR / "external_validation.json")
+    if not ev:
+        return ""
+    a2, a1 = ev["arm2"], ev["arm1"]
+    rows = ""
+    for m in a2["models"]:
+        cal = (f'{m["calibration_slope"]:.2f}' if "calibration_slope" in m else "—")
+        cil = (f'{m["calibration_intercept"]:+.2f}' if "calibration_intercept" in m else "—")
+        rows += (f'<tr><td style="text-align:left">{esc(m["name"])}</td>'
+                 f'<td class="num">{m["auroc"]:.3f} <span class="note">[{m["ci"]["auroc"][0]:.3f}–{m["ci"]["auroc"][1]:.3f}]</span></td>'
+                 f'<td class="num">{m["brier"]:.3f}</td><td class="num">{cal}</td><td class="num">{cil}</td></tr>')
+    arm1 = ""
+    if "c_index" in a1:
+        arm1 = (f'<p class="note" style="margin-top:10px">Arm 1 Cox model on {a1["n"]:,} MIMIC-IV outpatients: C-index '
+                f'{a1["c_index"]:.2f} (development {a1["dev_c_index"]:.2f}); 2-year risk predicted {a1["mean_predicted_2y"]:.1%} '
+                f'vs. observed {a1["observed_km_2y"]:.1%}.</p>')
+    return f"""
+<div class="card" style="margin-top:18px"><h2>Temporal external validation · {esc(ev["source"])}, {ev["after_year"] + 1}+</h2>
+<p class="result-msg">The MIMIC-III models, unchanged, scored on {a2["events"]:,} draws from {a2["patients"]:,} later patients
+(only events that cannot overlap MIMIC-III in time). Calibration slope 1 and intercept 0 are perfect.</p>
+<table><tr><th>Model</th><th class="num">AUROC [95% CI]</th><th class="num">Brier ↓</th><th class="num">Cal. slope</th>
+<th class="num">Cal. intercept</th></tr>{rows}</table>{arm1}</div>
+<div class="figs">
+  <div class="card"><img src="/fig/ext_arm2_auroc.png" alt="Development vs external AUROC" loading="lazy"></div>
+  <div class="card"><img src="/fig/ext_arm2_calibration.png" alt="External calibration" loading="lazy"></div>
+</div>"""
+
+
+def results_tab() -> str:
+    r = load_json(RESULTS_DIR / "results.json")
+    if not r:
+        return """<h1>Model results</h1><div class="card"><p>No results yet. Train with:</p>
+<pre><code>python -m thyroid_cds.train</code></pre></div>"""
+    a2, a1 = r["arm2"], r["arm1"]
+    d = a2["dataset"]
+    lo, hi = d["target"]
+    rows = "".join(
+        f'<tr><td style="text-align:left">{esc(m["name"])}</td>'
+        f'<td class="num">{m["auroc"]:.3f} <span class="note">[{m["ci"]["auroc"][0]:.2f}–{m["ci"]["auroc"][1]:.2f}]</span></td>'
+        f'<td class="num">{m["auprc"]:.3f}</td><td class="num">{m["brier"]:.3f}</td></tr>' for m in a2["models"])
+    rm = a2["rule_misses"]
+    tiers = "".join(f'<tr><td style="text-align:left">{k.title()} model risk</td><td class="num">{v["n"]}</td>'
+                    f'<td class="num">{v["rate"]:.0%}</td></tr>'
+                    for k, v in sorted(rm["tiers"].items(), key=lambda kv: ["low", "middle", "high"].index(kv[0])))
+    bands = list(["TSH < 2.5", "TSH 2.5-4.5", "TSH 4.5-10 (gray zone)"])
+    base = {b["band"]: b for b in a1["bands"]}
+    sens = {x["analysis"]: x["bands"] for x in a1["sensitivity"]}
+    km_rows = "".join(
+        f'<tr><td style="text-align:left">{esc(b)}</td>'
+        f'<td class="num">{base[b]["naive_progression_among_retested"]:.0%}</td>'
+        f'<td class="num">{base[b]["km_2y_progression"]:.0%}</td>'
+        f'<td class="num">{sens["Both"].get(b, {}).get("km_2y_progression", float("nan")):.0%}</td></tr>'
+        for b in bands)
+    fig = lambda name, alt: f'<img src="/fig/{name}" alt="{alt}" loading="lazy">'
+    missing = ", ".join(d["features_unavailable"]) or "none"
+    return f"""
+<h1>Model results</h1>
+<p class="lede">Arm 2 predicts whether the <b>next</b> TSH ({d["horizon_days"][0]}–{d["horizon_days"][1]} days later) will be
+outside {lo}–{hi} uIU/mL, using only what is known at the current draw. Developed on {d["dev_events"]:,} draws
+({d["dev_patients"]} patients) with patient-grouped 5-fold CV; evaluated once on a held-out set of
+{d["test_events"]:,} draws ({d["test_patients"]} patients) no model ever saw. {d["outcome_rate"]:.0%} of next TSHs were out of range.</p>
+
+<div class="card"><h2>Arm 2 · held-out test performance</h2>
+<table><tr><th>Model</th><th class="num">AUROC [95% CI]</th><th class="num">AUPRC</th><th class="num">Brier ↓</th></tr>{rows}</table>
+<div class="note" style="margin-top:8px">95% CIs from 1,000 patient-level bootstrap resamples. Features unavailable in this build: {esc(missing)}.</div></div>
+
+<div class="figs">
+  <div class="card">{fig("arm2_roc.png", "ROC curves")}</div>
+  <div class="card">{fig("arm2_calibration.png", "Calibration curves")}</div>
+  <div class="card">{fig("arm2_shap.png", "SHAP summary")}</div>
+  <div class="card">{fig("arm2_subgroups.png", "Subgroup AUROC")}</div>
+</div>
+
+{external_section()}
+
+<div class="grid halves" style="margin-top:18px">
+  <div class="card"><h2>Where the rule says "on target"</h2>
+    <p class="result-msg">The guideline rule would hold the dose for {rm["rule_hold_events"]} test draws, yet
+    {rm["rule_hold_went_out_of_range"]} of them were out of range at the next check. The model ranks these
+    (AUROC {rm["rule_hold_auroc"]:.2f} within this group):</p>
+    <table><tr><th>Group</th><th class="num">Draws</th><th class="num">Next TSH out of range</th></tr>{tiers}</table></div>
+  <div class="card"><h2>Arm 1 · progression model and its label problem</h2>
+    <table><tr><th>First TSH</th><th class="num">Naive</th><th class="num">Kaplan–Meier</th><th class="num">Outpatient, &gt;30 d</th></tr>{km_rows}</table>
+    <p class="note" style="margin-top:10px">2-year progression to TSH &gt; 10 or thyroid hormone. In MIMIC-III, most "progression" happens
+    within days of an ICU stay and only sick patients are retested, so even normal-TSH patients appear to progress.
+    We therefore trained the deployed Cox model only on the cleaned cohort (outpatient, &gt;30 d):
+    held-out C-index {a1["deploy_model"]["test_c_index"]:.2f}, HR per doubling of TSH
+    {a1["deploy_model"]["hazard_ratios"]["log2_tsh"]:.2f}, 2-year risk predicted {a1["deploy_model"]["test_mean_predicted_2y"]:.0%}
+    vs. observed {a1["deploy_model"]["test_observed_km_2y"]:.0%}. The app shows it next to the published estimate.</p></div>
+</div>"""
 
 
 def render(query: str) -> str:
@@ -407,13 +570,26 @@ def render(query: str) -> str:
         tab = {"1": "arm1", "2": "arm2"}.get(q.get("arm", [""])[0], "overview")
     summary = load_summary()
     body = {"arm1": lambda: arm1_tab(q, summary), "arm2": lambda: arm2_tab(q),
-            "cohort": lambda: cohort_tab(summary)}.get(tab, lambda: overview(summary))()
+            "cohort": lambda: cohort_tab(summary), "results": results_tab}.get(tab, lambda: overview(summary))()
     return page(tab if tab in dict(TABS) else "overview", body, summary)
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
+        if url.path.startswith("/fig/"):
+            name = Path(url.path).name
+            path = RESULTS_DIR / "figures" / name
+            if not name.endswith(".png") or not path.is_file():
+                self.send_error(404)
+                return
+            data = path.read_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "image/png")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if url.path != "/":
             self.send_error(404)
             return

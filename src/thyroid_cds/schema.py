@@ -1,9 +1,3 @@
-"""Schema contracts for raw MIMIC-IV inputs and the processed tables we emit.
-
-Raw schemas pin dtypes for the columns we depend on so a version bump or a
-corrupted download fails loudly at ingest instead of silently downstream.
-"""
-
 from __future__ import annotations
 
 import polars as pl
@@ -38,6 +32,9 @@ RAW_SCHEMAS: dict[str, dict[str, pa.DataType]] = {
         "value": pa.string(), "valuenum": pa.float64(), "valueuom": pa.string(),
         "ref_range_lower": pa.float64(), "ref_range_upper": pa.float64(),
         "flag": pa.string(), "priority": pa.string(), "comments": pa.string(),
+    },
+    "icustays": {
+        "subject_id": pa.int64(), "hadm_id": pa.int64(), "intime": _ts, "outtime": _ts,
     },
     "prescriptions": {
         "subject_id": pa.int64(), "hadm_id": pa.int64(), "starttime": _ts, "stoptime": _ts,

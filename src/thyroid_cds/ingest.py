@@ -1,8 +1,3 @@
-"""Stream raw MIMIC-IV csv.gz files into small, filtered Parquet extracts.
-
-Full MIMIC-IV labevents is ~120M rows (~18 GB uncompressed)
-"""
-
 from __future__ import annotations
 
 import re
@@ -65,10 +60,6 @@ def extract_all(mimic_root: Path, out_dir: Path, log=print) -> dict[str, int]:
     """Build the filtered extracts the rest of the pipeline reads."""
     mimic_root, out_dir = Path(mimic_root), Path(out_dir)
     item_ids = pa.array(list(config.LAB_ITEMS), pa.int64())
-    drug_re = "|".join(
-        p.removeprefix("(?i)")
-        for p in (config.THYROID_REPLACEMENT_RE, config.ANTITHYROID_RE)
-    )
 
     jobs = {
         "patients": ("hosp", None),
@@ -76,11 +67,18 @@ def extract_all(mimic_root: Path, out_dir: Path, log=print) -> dict[str, int]:
         "d_labitems": ("hosp", None),
         "diagnoses_icd": ("hosp", None),
         "labevents": ("hosp", lambda b: pc.is_in(b["itemid"], item_ids)),
-        "prescriptions": ("hosp", lambda b: _regex_mask(b["drug"], "(?i)" + drug_re)),
+        "prescriptions": ("hosp", lambda b: _regex_mask(b["drug"], config.EXTRACT_DRUG_RE)),
+        "icustays": ("icu", None),  # optional: flags TSH drawn during an ICU stay
     }
     counts = {}
     for table, (module, keep) in jobs.items():
-        src = _source(mimic_root, module, table)
+        try:
+            src = _source(mimic_root, module, table)
+        except FileNotFoundError:
+            if table == "icustays":
+                log(f"  {table:<14} not found, skipped")
+                continue
+            raise
         log(f"  {table:<14} <- {src.name}")
         counts[table] = stream_filter(src, out_dir / f"{table}.parquet", table, keep)
         log(f"  {table:<14} {counts[table]:>12,} rows")

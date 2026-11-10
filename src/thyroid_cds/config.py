@@ -53,6 +53,19 @@ THYROID_REPLACEMENT_RE = r"(?i)levothyrox|synthroid|levoxyl|unithroid|tirosint|l
 LEVOTHYROXINE_RE = r"(?i)levothyrox|synthroid|levoxyl|unithroid|tirosint"
 ANTITHYROID_RE = r"(?i)methimazole|propylthiouracil|tapazole"
 
+# Drugs that move TSH or levothyroxine absorption independently of thyroid disease.
+# Feature name -> regex on prescriptions.drug. MIMIC prescriptions are inpatient-only,
+# so these flag recent in-hospital exposure, not outpatient use.
+INTERFERING_DRUGS: dict[str, str] = {
+    "rx_amiodarone": r"(?i)amiodarone",
+    "rx_glucocorticoid": r"(?i)prednis|hydrocortisone|dexamethasone|methylprednisolone|solu-?medrol",
+    "rx_dopamine": r"(?i)^dopamine",
+    "rx_lithium": r"(?i)lithium",
+    "rx_binder": r"(?i)ferrous|calcium carbonate|sevelamer|cholestyramine|sucralfate",
+    "rx_ppi": r"(?i)omeprazole|pantoprazole|lansoprazole|esomeprazole|rabeprazole",
+}
+INTERFERING_LOOKBACK = "30d"  # order active at, or started within this window before, the TSH
+
 # --- Diagnoses (ICD prefixes, dots removed as in MIMIC) --------------------
 THYROID_DX_PREFIXES = {
     9: ("240", "241", "242", "243", "244", "245", "246"),
@@ -84,3 +97,9 @@ GRAY_ZONE = (4.5, 10.0)   # subclinical hypothyroid gray zone (normal FT4)
 # --- Arm 2 --------------------------------------------------------------------
 ARM2_TRAIN_FRACTION = 0.70
 RANDOM_SEED = 20261007
+
+# Everything the prescriptions extract keeps (thyroid drugs + interfering drugs).
+EXTRACT_DRUG_RE = "(?i)" + "|".join(
+    p.removeprefix("(?i)")
+    for p in (THYROID_REPLACEMENT_RE, ANTITHYROID_RE, *INTERFERING_DRUGS.values())
+)
