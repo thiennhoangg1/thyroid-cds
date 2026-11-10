@@ -1,8 +1,9 @@
-"""Thyroid CDS prototype web app. Standard library only, works offline.
+"""Thyroid CDS web app. Standard library only, works offline.
 
-    python3 app.py            ->  http://localhost:8000
+    python3 app.py            ->  http://localhost:8000          (clinician tool)
+                                  http://localhost:8000/research  (cohort + model evaluation)
 
-The Cohort tab reads aggregate stats from data/processed/summary.json, written by
+The clinician view lives in src/thyroid_cds/clinic.py. The research Cohort tab reads aggregate stats from data/processed/summary.json, written by
 `python -m thyroid_cds.build` (override with THYROID_SUMMARY=/path/to/summary.json).
 """
 
@@ -20,7 +21,7 @@ from urllib.parse import parse_qs, urlencode, urlparse
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from thyroid_cds import arms  # noqa: E402  (stdlib-only module)
+from thyroid_cds import arms, clinic  # noqa: E402  (stdlib-only modules)
 
 SUMMARY_PATH = Path(os.environ.get("THYROID_SUMMARY", ROOT / "data/processed/summary.json"))
 RESULTS_DIR = Path(os.environ.get("THYROID_RESULTS", SUMMARY_PATH.parent / "results"))
@@ -208,18 +209,18 @@ def _val(x) -> str:
 
 
 def chips(tab: str, examples) -> str:
-    links = "".join(f'<a class="chip" href="/?{urlencode(dict(tab=tab, **params))}">{esc(name)}</a>'
+    links = "".join(f'<a class="chip" href="/research?{urlencode(dict(tab=tab, **params))}">{esc(name)}</a>'
                     for name, params in examples)
     return f'<div class="chips"><span>Try a case:</span>{links}</div>'
 
 
 def page(tab: str, body: str, summary: dict | None) -> str:
-    nav = "".join(f'<a href="/?tab={k}" class="{"on" if k == tab else ""}">{v}</a>' for k, v in TABS)
+    nav = "".join(f'<a href="/research?tab={k}" class="{"on" if k == tab else ""}">{v}</a>' for k, v in TABS)
     src = esc(summary["source"]) if summary else "No cohort built"
     return f"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Thyroid CDS</title><style>{CSS}</style></head><body>
-<header><div class="bar"><div class="brand"><div class="logo">T</div>Thyroid CDS</div>
+<header><div class="bar"><div class="brand"><div class="logo">T</div>Thyroid CDS · Research</div>
 <nav>{nav}</nav><span class="pill">Data: {src}</span></div></header>
 <main>{body}</main></body></html>"""
 
@@ -286,7 +287,7 @@ def arm1_tab(q: dict, summary: dict | None) -> str:
     return f"""
 <h1>Arm 1 · New or undiagnosed patient</h1>
 <div class="grid two">
-  <form class="card" method="get" action="/">
+  <form class="card" method="get" action="/research">
     <input type="hidden" name="tab" value="arm1">
     {chips("arm1", ARM1_EXAMPLES)}
     <label>TSH <span class="hint">uIU/mL</span><input type="number" step="any" min="0" name="tsh" required value="{_val(tsh)}" autofocus></label>
@@ -354,7 +355,7 @@ def arm2_tab(q: dict) -> str:
     return f"""
 <h1>Arm 2 · On levothyroxine</h1>
 <div class="grid two">
-  <form class="card" method="get" action="/">
+  <form class="card" method="get" action="/research">
     <input type="hidden" name="tab" value="arm2">
     {chips("arm2", ARM2_EXAMPLES)}
     <label>TSH <span class="hint">uIU/mL</span><input type="number" step="any" min="0" name="tsh" required value="{_val(tsh)}" autofocus></label>
@@ -590,12 +591,23 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
-        if url.path != "/":
+        q = parse_qs(url.query, keep_blank_values=True)
+        model_dir = RESULTS_DIR / "model"
+        routes = {
+            "/": lambda: ("text/html; charset=utf-8", clinic.shell(clinic.tool_page(q, model_dir), "tool")),
+            "/about": lambda: ("text/html; charset=utf-8", clinic.shell(clinic.about_page(model_dir), "about")),
+            "/research": lambda: ("text/html; charset=utf-8", render(url.query)),
+            "/manifest.webmanifest": lambda: ("application/manifest+json", clinic.manifest()),
+            "/icon.svg": lambda: ("image/svg+xml", clinic.ICON_SVG),
+            "/sw.js": lambda: ("text/javascript; charset=utf-8", clinic.SERVICE_WORKER),
+        }
+        if url.path not in routes:
             self.send_error(404)
             return
-        body = render(url.query).encode()
+        ctype, text = routes[url.path]()
+        body = text.encode()
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -606,5 +618,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 8000))
-    print(f"Thyroid CDS prototype running at http://localhost:{port}")
+    print(f"Thyroid Assistant running at http://localhost:{port}  (research views: /research)")
     HTTPServer(("", port), Handler).serve_forever()
