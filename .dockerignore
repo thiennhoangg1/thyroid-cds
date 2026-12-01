@@ -1,0 +1,11 @@
+# Keep patient data and the MIMIC-derived model out of the build context entirely.
+data/
+**/*.parquet
+.venv/
+.git/
+**/__pycache__/
+.pytest_cache/
+tests/
+docs/
+*.code-workspace
+.DS_Store
