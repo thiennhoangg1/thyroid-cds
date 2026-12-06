@@ -65,11 +65,16 @@ def arm2_dataset(a2: pl.DataFrame) -> pl.DataFrame:
         & pl.col("retest_days").is_between(*HORIZON_DAYS)
         & ~pl.col("pregnant")
     )
+    return add_features(df).with_columns(y=~pl.col("next_tsh").is_between(lo, hi))
+
+
+def add_features(df: pl.DataFrame) -> pl.DataFrame:
+    """Model features derived from an Arm 2 event row (shared by train, monitor and effect)."""
+    lo, hi = TARGET
     for c in ["in_icu", *config.INTERFERING_DRUGS]:
         if c not in df.columns:
             df = df.with_columns(pl.lit(None, pl.Boolean).alias(c))
     return df.with_columns(
-        y=~pl.col("next_tsh").is_between(lo, hi),
         log_tsh=pl.col("tsh").log10(),
         log_prev_tsh=pl.col("prev_tsh").log10(),
         # Risk is U-shaped in TSH, so give linear models the distance outside the target band.
@@ -85,6 +90,22 @@ def arm2_dataset(a2: pl.DataFrame) -> pl.DataFrame:
         .when(pl.col("age") < 80).then(pl.lit("65-79")).otherwise(pl.lit("80+")),
         setting=pl.when(pl.col("outpatient")).then(pl.lit("Outpatient")).otherwise(pl.lit("Inpatient")),
         rule_flag=~pl.col("tsh").is_between(lo, hi),
+    )
+
+
+def add_days_since_last_order(df: pl.DataFrame, doses: pl.DataFrame) -> pl.DataFrame:
+    """Days from the patient's last levothyroxine order (at or before index_time) to index_time.
+
+    `current_dose_mcg` comes from a backward as-of join with no tolerance, so the "current" dose can be
+    an order from years earlier; this column lets analyses require a recent order (sensitivity).
+    """
+    d = doses.select("subject_id", pl.col("starttime").alias("_last_order")).sort("subject_id", "_last_order")
+    return (
+        df.sort("subject_id", "index_time")
+        .join_asof(d, left_on="index_time", right_on="_last_order", by="subject_id", strategy="backward",
+                   check_sortedness=False)
+        .with_columns(days_since_last_order=(pl.col("index_time") - pl.col("_last_order")).dt.total_hours() / 24)
+        .drop("_last_order")
     )
 
 

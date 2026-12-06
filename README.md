@@ -45,3 +45,22 @@ pytest -q                                   # pipeline + service tests; the real
 python scripts/measure_metrics.py           # -> data/processed/results/extra_metrics.json
 python scripts/loadtest.py --url http://127.0.0.1:8000 --requests 2000 --concurrency 20
 ```
+
+## Final-report analyses (Demo 3)
+
+Each writes aggregate results to `data/processed/results/` and figures to `results/figures/`.
+Every published count is 11 or more (PhysioNet small-cell rule).
+
+```bash
+python -m thyroid_cds.validate    # temporal validation, MIMIC-III -> MIMIC-IV 2013+   -> external_validation.json
+python -m thyroid_cds.subgroups   # deployed model by sex, with bootstrap CIs          -> subgroups_sex.json
+python -m thyroid_cds.monitor     # personalized TSH recheck interval (Cox, frontier)  -> monitoring.json
+python -m thyroid_cds.effect      # raise vs. hold dose, target trial emulation (AIPW) -> treatment_effect.json
+python scripts/plot_loadtest.py   # latency chart from loadtest.json                   -> figures/api_latency.png
+```
+
+### Live demo
+
+```bash
+scripts/demo.sh    # starts the API on :8000, sends the demo patient and an invalid request, then stops it
+```
